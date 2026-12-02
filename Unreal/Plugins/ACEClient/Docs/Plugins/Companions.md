@@ -56,7 +56,8 @@ one character-specific saved object; `ui` allows rows and selection; `markers`
 allows world/map annotations; `waypoint` controls the enabled Waypoint arrow;
 `messaging` exchanges local events; `commands` invokes the documented native
 command bridges. `identify` permits targeted background appraisal, and `sound`
-permits bounded bundled WAV notifications; see [API 2](PublicAPI.md#permissions-and-snapshots).
+permits bounded WAV notifications from bundled assets or user-selected imported
+sounds; see [API 2](PublicAPI.md#permissions-and-snapshots).
 Companion manifests cannot request automation or native-tool
 permissions. Native settings also support bool, number and choice controls.
 
@@ -193,6 +194,9 @@ This API does not load arbitrary textures or execute custom Slate/widget code.
 ```lua
 return {messages={{to="other_tracker",topic="quest_changed",text="red_rats"}}}
 ```
+
+For messages between separate client processes, API 2 companions can instead
+use [`client_messaging`](PublicAPI.md#channels-between-local-clients).
 
 Both sender and receiver must have `messaging`; the receiver must be a running
 companion. Up to eight messages per callback, topic up to 64 characters, text up

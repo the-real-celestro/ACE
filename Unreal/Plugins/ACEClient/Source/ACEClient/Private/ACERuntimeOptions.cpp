@@ -1,12 +1,15 @@
 #include "ACERuntimeOptions.h"
 #include "UI/ACERetailTextBlock.h"
 #include "UI/ACEUIGameplayBinder.h"
+#include "Sky/ACELegionsEnvironment.h"
 #include "Misc/ConfigCacheIni.h"
+#include "Misc/App.h"
 #include "HAL/IConsoleManager.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Engine/UserInterfaceSettings.h"
 #include "Engine/World.h"
 #include "ACEEnvCellActor.h"
+#include "ACEDatSubsystem.h"
 #include "ACETerrainPresenterComponent.h"
 #include "Dat/ACEWorldTextureMipProvider.h"
 #include "UObject/UObjectIterator.h"
@@ -19,8 +22,16 @@ namespace
  float CachedPluginTextScale=1.f;
  float AmbientGain=1.f,EffectsGain=1.f;
  int32 AppliedDynamicLightingQuality=2;
+ bool bUniformDungeonLighting=false;
+ bool bLegionsSky=false;
+ bool bClassicMovement=false;
+ bool bStationaryMissileAttacks=false;
 }
 int32 DynamicLightingQuality() { return AppliedDynamicLightingQuality; }
+bool UniformDungeonLighting() { return bUniformDungeonLighting; }
+bool LegionsSky() { return bLegionsSky; }
+bool ClassicMovement() { return bClassicMovement; }
+bool StationaryMissileAttacks() { return bStationaryMissileAttacks; }
 float Get(const TCHAR* Key)
 {
  for (const auto& O : Values) if (FCString::Strcmp(O.Key,Key)==0) {
@@ -34,6 +45,7 @@ float Get(const TCHAR* Key)
     float Legacy=1.f;
     if(GConfig->GetFloat(TEXT("ACE.Presentation"),TEXT("FieldOfView"),Legacy,GGameUserSettingsIni)) V=90.f*Legacy;
    }
+   else if (FCString::Strcmp(Key,TEXT("LegionsGroundCover"))==0) V=Get(TEXT("LegionsGrass"));
    else if (FCString::Strcmp(Key,TEXT("ScreenBrightness"))==0)
    {
     // Old values were gamma, not an output multiplier. Preserve the neutral
@@ -59,6 +71,15 @@ void Set(const TCHAR* Key,float Value)
 }
 void Apply()
 {
+ ACELegionsSky::RefreshEnvironment();
+ bLegionsSky=Get(TEXT("LegionsSky"))>.5f;
+ bClassicMovement=Get(TEXT("ClassicMovement"))>.5f;
+ bStationaryMissileAttacks=Get(TEXT("StationaryMissileAttacks"))>.5f;
+ // Windows/Linux apply this gain to the entire audio device after focus loss.
+ // Our emitter gains alone cannot override Unreal's default background mute.
+ const float BackgroundGain=Get(TEXT("ActiveSoundOnly"))>.5f?0.f:1.f;
+ FApp::SetUnfocusedVolumeMultiplier(BackgroundGain);
+ if(!FApp::HasFocus()) FApp::SetVolumeMultiplier(BackgroundGain);
  SoundSettingsFrame=MAX_uint64;
  PluginTextSettingsFrame=MAX_uint64;
  UACEWorldTextureMipProvider::RefreshQuality();
@@ -68,7 +89,15 @@ void Apply()
  const int32 LightingQuality=FMath::RoundToInt(Get(TEXT("DynamicLightingQuality")));
  if (auto* C=IConsoleManager::Get().FindConsoleVariable(TEXT("ace.FXLightBudget")))
   C->Set(FMath::RoundToInt(Get(TEXT("EffectLightLimit"))),ECVF_SetByGameSetting);
- if(AppliedDynamicLightingQuality!=LightingQuality)
+ const bool bUniform=Get(TEXT("UniformDungeonLighting"))>.5f;
+ const bool bUniformChanged=bUniform!=bUniformDungeonLighting;
+ if(bUniformChanged)
+ {
+  bUniformDungeonLighting=bUniform;
+  for(TObjectIterator<UACEDatSubsystem> It;It;++It)
+   if(IsValid(*It) && !It->IsTemplate()) It->RefreshDungeonLighting();
+ }
+ if(AppliedDynamicLightingQuality!=LightingQuality || bUniformChanged)
  {
   AppliedDynamicLightingQuality=LightingQuality;
   // Loaded rooms do not tick. Refresh only on preference changes; newly
@@ -126,7 +155,7 @@ float PluginTextScale()
  }
  return CachedPluginTextScale;
 }
-float DesktopUIScale(FIntPoint Size,bool bVR)
+float DesktopUIScale(FIntPoint Size,bool bVR,float WindowDPIScale)
 {
  if (bVR || Size.X<=0 || Size.Y<=0) return 1.f;
  // A small/unsupported display mode must still expose the complete interface
@@ -135,12 +164,15 @@ float DesktopUIScale(FIntPoint Size,bool bVR)
  if (MinimumFit<1.f) return FMath::Max(.01f,MinimumFit);
  // Whole quarter steps, with room for the complete native 800x600 interface.
  const float Fit=FMath::Max(1.f,FMath::FloorToFloat(FMath::Min(Size.X/800.f,Size.Y/600.f)*4.f)/4.f);
- return FMath::Min(FMath::RoundToFloat(Get(TEXT("DesktopUIScale"))*4.f)/4.f,Fit);
+ // SGameLayerManager cancels the window's native DPI. Include it here once
+ // so all retail chrome, content and hit targets share the Windows scale.
+ const float NativeScale=FMath::IsFinite(WindowDPIScale)?FMath::Clamp(WindowDPIScale,.5f,8.f):1.f;
+ return FMath::Min(FMath::RoundToFloat(Get(TEXT("DesktopUIScale"))*4.f)/4.f*NativeScale,Fit);
 }
-void ApplyDesktopUIScale(FIntPoint Size,bool bVR)
+void ApplyDesktopUIScale(FIntPoint Size,bool bVR,float WindowDPIScale)
 {
  // Slate applies this once to the whole viewport, including child controls,
  // text rasterization and input coordinates. VR surfaces have their own scale.
- GetMutableDefault<UUserInterfaceSettings>()->ApplicationScale=DesktopUIScale(Size,bVR);
+ GetMutableDefault<UUserInterfaceSettings>()->ApplicationScale=DesktopUIScale(Size,bVR,WindowDPIScale);
 }
 }

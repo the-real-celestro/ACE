@@ -22,6 +22,21 @@ Update-Quest.cmd. It updates the app while keeping your DAT files, saved login,
 and VR settings. Do not uninstall the old app first. If the original data
 installation is incomplete, use Install-Quest.cmd instead.
 
+OPTIONAL AC2 LEGIONS ARTWORK
+
+1. Install or update AC:VR from this full bundle. Connect your Quest by USB
+   and close the game.
+2. On the PC, run Install-AC2-Sky.cmd. Choose portal.dat from your own AC2
+   Legions installation, or choose Saved\Skies\Legions.sky from an existing
+   AC:Unreal import. The cache is the smaller transfer. For portal.dat, allow
+   free space on the headset for two copies during USB transfer.
+3. Open AC:VR. Under Options > VR settings > Graphics, choose "Import AC2 artwork".
+   Choose sky, ground textures, grass textures, interactive grass and tree models individually.
+
+The sky and your choice survive ordinary app updates. To replace the sky,
+repeat steps 2 and 3. For a single install and transfer from the command line,
+pass -AC2SkyPath "C:\path to AC2\portal.dat" to Install-Quest.cmd or Update-Quest.cmd.
+
 INSTALL
 
 1. Extract the entire ZIP into a normal folder on your Windows PC.
@@ -89,6 +104,11 @@ Use this project's VR-enabled server for its custom VR combat/pose extensions.
 
 UPDATES / TROUBLESHOOTING
 
+- Three dots before the account screen on v166: use the complete v170 Quest
+  bundle and run its Update-Quest.cmd to replace the APK and keep your DATs
+  and logins. The updated APK enables the Quest Vulkan device profile. Data repair
+  only checks the DATs. If the dots persist, capture diagnostics while the
+  headset is awake and the app is open.
 - Black screen or "AC:VR isn't responding" before login: while the failure is
   still recent, connect USB and run Diagnose-Quest.cmd. Accept USB debugging if
   needed. Send the resulting Quest-Diagnostics-*.zip. It records app version,

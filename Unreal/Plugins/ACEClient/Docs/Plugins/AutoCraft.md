@@ -1,9 +1,7 @@
 # Auto Craft
 
-Enable **Auto Craft** in **Plugin Manager**, then open its mortar-and-pestle icon
-on the plugin bar. It is independent of UCM and Item Tools. It uses the same
-movable, resizable, pinnable window and background-opacity settings as the other
-plugins. Disabling its manager checkbox also stops the job.
+Open **Auto Craft** from its mortar-and-pestle icon to run a crafting job independently
+of UCM. Disabling the plugin stops the job.
 
 Choose a **Category**, then an **Item**. Every dropdown has a search field: type
 words in any order to narrow its results, then click a result or press Enter for
@@ -76,6 +74,19 @@ The category, recipe, quantity and checkboxes are saved separately for each
 character and server. Window placement and enablement use normal plugin settings.
 Logging out, changing character, dying or disabling the plugin stops crafting;
 jobs never automatically restart at login.
+
+## Ammunition in UCM
+
+In UCM, go to **Recovery → Automatic crafting** and turn on **Craft ammunition
+from bundles**. Set **Craft when ammunition is below** to the number of rounds
+you want available before UCM makes another batch. The default is 25. The
+checkbox works independently of the general supply crafting checkbox.
+
+When selecting a missile loadout, UCM counts compatible ammunition across the
+equipped stack and packs. It combines matching regular or wrapped bundles for
+standard arrows, quarrels and atlatl darts, including elemental variants. It
+checks Fletching, waits for peace mode and the server's inventory result, then
+resumes the loadout. Keep the matching shafts and arrowheads in inventory.
 
 ## Catalog scope and provenance
 

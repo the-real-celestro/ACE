@@ -9,6 +9,7 @@
 #include "Engine/TextureRenderTarget2D.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Components/Slider.h"
+#include "Components/CheckBox.h"
 #include "Blueprint/WidgetTree.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "ProceduralMeshComponent.h"
@@ -20,6 +21,7 @@
 #include "ACERuntimeOptions.h"
 #include "ACEDisplayView.h"
 #include "SceneViewExtension.h"
+#include "Framework/Application/SlateApplication.h"
 #include "UI/ACEVideoSettingsWidget.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FACEDisplaySettingsTest,"ACE.Rendering.DisplaySettings",
@@ -55,6 +57,110 @@ bool FACEDisplaySettingsTest::RunTest(const FString&)
     ON_SCOPE_EXIT { GI->Shutdown(); GEngine->DestroyWorldContext(World); World->DestroyWorld(false); };
 
     auto* Options=CreateWidget<UACEVideoSettingsWidget>(GI); Options->TakeWidget();
+    {
+        auto* Missile=Cast<UCheckBox>(Options->WidgetTree->FindWidget(TEXT("StationaryMissileAttacks")));
+        if(!TestNotNull(TEXT("Input Options offers stationary missile attacks"),Missile))return false;
+        TestFalse(TEXT("Existing profiles keep their missile behavior"),Missile->IsChecked());
+        Missile->SetIsChecked(true);
+        TestTrue(TEXT("Missile preference waits for Apply"),Options->HasPendingChanges() && !ACERuntimeOptions::StationaryMissileAttacks());
+        Options->ResetVideo();TestFalse(TEXT("Reset discards missile edit"),Missile->IsChecked());
+        Missile->SetIsChecked(true);Options->ApplyRuntimeOptions();
+        TestTrue(TEXT("Stationary missiles can be enabled independently"),ACERuntimeOptions::StationaryMissileAttacks() && !ACERuntimeOptions::ClassicMovement());
+        auto* Movement=Cast<UCheckBox>(Options->WidgetTree->FindWidget(TEXT("ClassicMovement")));
+        if(!TestNotNull(TEXT("Classic movement appears in Input Options"),Movement))return false;
+        TestFalse(TEXT("Existing profiles default to free casting movement"),Movement->IsChecked());
+        Movement->SetIsChecked(true);
+        TestTrue(TEXT("Classic movement enables Apply"),Options->HasPendingChanges());
+        TestFalse(TEXT("Editing the checkbox leaves active movement alone"),ACERuntimeOptions::ClassicMovement());
+        Options->ResetVideo();TestFalse(TEXT("Reset discards the edit"),Movement->IsChecked());
+        Movement->SetIsChecked(true);Options->ApplyRuntimeOptions();
+        FConfigFile Saved;Saved.Read(GGameUserSettingsIni);float Setting=0;
+        TestTrue(TEXT("Apply persists classic movement"),Saved.GetFloat(TEXT("ACE.Presentation"),TEXT("ClassicMovement"),Setting)&&Setting==1.f);
+        auto* Reopened=CreateWidget<UACEVideoSettingsWidget>(GI);Reopened->TakeWidget();
+        TestTrue(TEXT("Reopening restores classic movement"),CastChecked<UCheckBox>(Reopened->WidgetTree->FindWidget(TEXT("ClassicMovement")))->IsChecked());
+        TestTrue(TEXT("Reopening restores stationary missiles"),CastChecked<UCheckBox>(Reopened->WidgetTree->FindWidget(TEXT("StationaryMissileAttacks")))->IsChecked());
+        Options->DefaultsVideo();
+        TestTrue(TEXT("Defaults stages free movement until applied"),!Movement->IsChecked()&&ACERuntimeOptions::ClassicMovement());
+        Options->ApplyRuntimeOptions();
+        TestFalse(TEXT("Applying Defaults restores free movement"),ACERuntimeOptions::ClassicMovement());
+        TestFalse(TEXT("Applying Defaults restores missile behavior"),ACERuntimeOptions::StationaryMissileAttacks());
+        Options->ResetVideo();
+    }
+    {
+        auto* Audio=Cast<UCheckBox>(Options->WidgetTree->FindWidget(TEXT("BackgroundAudio")));
+        if(!TestNotNull(TEXT("Background audio toggle exists in Sound Options"),Audio))return false;
+        TestFalse(TEXT("New installs retain the previous background-mute default"),Audio->IsChecked());
+        Audio->SetIsChecked(true);Audio->OnCheckStateChanged.Broadcast(true);
+        TestTrue(TEXT("Background audio enables Apply"),Options->HasPendingChanges());
+        TestEqual(TEXT("Audio checkbox does not save before Apply"),ACERuntimeOptions::Get(TEXT("ActiveSoundOnly")),1.f);
+        Options->ResetVideo();TestFalse(TEXT("Reset discards the audio draft"),Audio->IsChecked());
+        Audio->SetIsChecked(true);Options->ApplyRuntimeOptions();
+        TestEqual(TEXT("Apply removes the engine-level background mute"),FApp::GetUnfocusedVolumeMultiplier(),1.f);
+        FConfigFile SavedAudio;SavedAudio.Read(GGameUserSettingsIni);float LegacyMute=1;
+        TestTrue(TEXT("Background audio persists using the existing inverse preference"),
+            SavedAudio.GetFloat(TEXT("ACE.Presentation"),TEXT("ActiveSoundOnly"),LegacyMute)&&LegacyMute==0.f);
+        auto* ReopenedAudio=CreateWidget<UACEVideoSettingsWidget>(GI);ReopenedAudio->TakeWidget();
+        TestTrue(TEXT("Reopening preserves background audio / legacy opt-out of active-only"),
+            Cast<UCheckBox>(ReopenedAudio->WidgetTree->FindWidget(TEXT("BackgroundAudio")))->IsChecked());
+        Options->DefaultsVideo();TestFalse(TEXT("Defaults stages background mute"),Audio->IsChecked());
+        TestEqual(TEXT("Defaults does not mute audio before Apply"),FApp::GetUnfocusedVolumeMultiplier(),1.f);
+        Options->ResetVideo();TestTrue(TEXT("Reset restores the saved background preference"),Audio->IsChecked());
+        if(FSlateApplication::IsInitialized())
+        {
+            auto& App=FSlateApplication::Get();const bool WasActive=App.IsActive();
+            ON_SCOPE_EXIT {App.ProcessApplicationActivationEvent(WasActive);ACERuntimeOptions::Apply();};
+            App.ProcessApplicationActivationEvent(false);ACERuntimeOptions::Apply();
+            TestFalse(TEXT("Audio regression runs with the application inactive"),App.IsActive());
+            TestEqual(TEXT("Background effects and plugin alerts remain audible"),ACERuntimeOptions::SoundGain(false),1.f);
+            TestEqual(TEXT("Background ambient sounds remain audible"),ACERuntimeOptions::SoundGain(true),1.f);
+            Audio->SetIsChecked(false);Options->ApplyRuntimeOptions();
+            TestEqual(TEXT("Disabling background audio restores engine mute"),FApp::GetUnfocusedVolumeMultiplier(),0.f);
+            TestEqual(TEXT("Inactive emitter/alert gain follows the disabled toggle"),ACERuntimeOptions::SoundGain(false),0.f);
+            App.ProcessApplicationActivationEvent(true);ACERuntimeOptions::Apply();
+            TestEqual(TEXT("Foreground sounds resume with background audio disabled"),ACERuntimeOptions::SoundGain(false),1.f);
+        }
+    }
+    // Send the same change notifications as a click or drag. A control that
+    // writes in its change handler would bypass both Apply and Reset.
+    const TCHAR* TerrainKeys[] = {TEXT("PersonalFarTerrain"),TEXT("PersonalFarScenery"),TEXT("PersonalFarSceneryFog"),
+        TEXT("PersonalFarWindows"),TEXT("PersonalFarTerrainTextures"),TEXT("PersonalSkyHorizon")};
+    TArray<UCheckBox*> TerrainChecks;
+    for (const TCHAR* Key : TerrainKeys)
+    {
+        auto* Check = Cast<UCheckBox>(Options->WidgetTree->FindWidget(Key));
+        if (!TestNotNull(Key,Check)) return false;
+        Check->SetIsChecked(true);
+        Check->OnCheckStateChanged.Broadcast(true);
+        TestTrue(FString::Printf(TEXT("%s enables Apply"),Key),Options->HasPendingChanges());
+        TestEqual(FString::Printf(TEXT("%s is unchanged until Apply"),Key),ACERuntimeOptions::Get(Key),0.f);
+        Options->ResetVideo();
+        TestFalse(FString::Printf(TEXT("Reset discards %s"),Key),Check->IsChecked());
+        TerrainChecks.Add(Check);
+    }
+    auto* Radius = Cast<USlider>(Options->WidgetTree->FindWidget(TEXT("PersonalFarTerrainRadius")));
+    auto* ObjectRadius = Cast<USlider>(Options->WidgetTree->FindWidget(TEXT("PersonalFarSceneryRadius")));
+    if (!TestNotNull(TEXT("Terrain radius slider"),Radius) || !TestNotNull(TEXT("Scenery radius slider"),ObjectRadius)) return false;
+    for (auto* Check : TerrainChecks) { Check->SetIsChecked(true); Check->OnCheckStateChanged.Broadcast(true); }
+    Radius->SetValue(80); Radius->OnValueChanged.Broadcast(80);
+    ObjectRadius->SetValue(18); ObjectRadius->OnValueChanged.Broadcast(18);
+    TestEqual(TEXT("Dragging terrain radius only edits the draft"),ACERuntimeOptions::Get(TEXT("PersonalFarTerrainRadius")),43.f);
+    TestEqual(TEXT("Dragging object radius only edits the draft"),ACERuntimeOptions::Get(TEXT("PersonalFarSceneryRadius")),6.f);
+    Options->ApplyRuntimeOptions();
+    FConfigFile TerrainSaved;
+    TerrainSaved.Read(GGameUserSettingsIni);
+    for (const TCHAR* Key : TerrainKeys)
+    {
+        float Value = 0;
+        TestTrue(FString::Printf(TEXT("Apply persists %s"),Key),TerrainSaved.GetFloat(TEXT("ACE.Presentation"),Key,Value) && Value == 1.f);
+    }
+    Options->DefaultsVideo();
+    for (auto* Check : TerrainChecks) TestFalse(TEXT("Defaults stages a cleared terrain checkbox"),Check->IsChecked());
+    TestEqual(TEXT("Defaults stages the default terrain radius"),Radius->GetValue(),43.f);
+    TestEqual(TEXT("Defaults stages the default object radius"),ObjectRadius->GetValue(),6.f);
+    Options->ResetVideo();
+    for (auto* Check : TerrainChecks) TestTrue(TEXT("Reset restores the applied terrain checkbox"),Check->IsChecked());
+    TestEqual(TEXT("Reset restores the applied terrain radius"),Radius->GetValue(),80.f);
+    TestEqual(TEXT("Reset restores the applied object radius"),ObjectRadius->GetValue(),18.f);
     auto* Brightness=Cast<USlider>(Options->WidgetTree->FindWidget(TEXT("ScreenBrightness")));
     auto* Contrast=Cast<USlider>(Options->WidgetTree->FindWidget(TEXT("Contrast")));
     if(!TestNotNull(TEXT("Brightness control exists"),Brightness)||!TestNotNull(TEXT("Contrast control exists"),Contrast)) return false;

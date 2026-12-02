@@ -31,7 +31,7 @@ public class ACEClient : ModuleRules
 			"Landscape"
 		});
 		PrivateDependencyModuleNames.AddRange(new string[] { "RenderCore", "RHI", "HTTP", "XmlParser", "AssetRegistry", "ACERetailRender", "PhysicsCore", "Chaos" });
-		AddEngineThirdPartyPrivateStaticDependencies(Target, "OpenSSL", "ICU");
+		AddEngineThirdPartyPrivateStaticDependencies(Target, "OpenSSL", "ICU", "Expat");
 		if (Target.Platform == UnrealTargetPlatform.Linux)
 		{
 			AddEngineThirdPartyPrivateStaticDependencies(Target, "SDL3");
@@ -63,5 +63,6 @@ public class ACEClient : ModuleRules
         RuntimeDependencies.Add("$(PluginDir)/Resources/Icons/...", StagedFileType.UFS);
         RuntimeDependencies.Add("$(PluginDir)/ClientMods/...", StagedFileType.UFS);
         RuntimeDependencies.Add("$(PluginDir)/Docs/Plugins/...", StagedFileType.NonUFS);
+        RuntimeDependencies.Add("$(PluginDir)/Data/Personal/...", StagedFileType.NonUFS); // personal: far-windows
 	}
 }

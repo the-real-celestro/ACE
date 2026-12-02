@@ -63,6 +63,7 @@ struct ACECLIENT_API FACEDecodedObject
 	uint32 CurrentWieldedLocation = 0; // ACE.Entity.Enum.EquipMask
 	uint32 ValidLocations = 0;         // ACE.Entity.Enum.EquipMask
 	int32 ClothingPriority = 0;
+	bool bHasClothingPriority = false;
 	int32 PhysicsState = 0;
 	float UseRadius = 0.6f;
 	/** PublicWeenieDesc AmmoType flags (Arrow/Bolt/Atlatl). */
@@ -85,6 +86,8 @@ struct ACECLIENT_API FACEDecodedObject
 	/** Explicit PhysicsScript data ID (DID type 0x34). */
 	int32 DefaultScriptId = 0;
 	float DefaultScriptIntensity = 0.f;
+	/** Bounded movement body in the source packet, shared with UpdateMotion. */
+	int32 MovementOffset = 0, MovementLength = 0;
 	/** Interpreted ForwardCommand from PhysicsDesc Movement (door On/Off, corpse Dead). */
 	int32 InitialMotionCommand = 0;
 	/** Interpreted MotionStance from PhysicsDesc Movement (packed ushort). */

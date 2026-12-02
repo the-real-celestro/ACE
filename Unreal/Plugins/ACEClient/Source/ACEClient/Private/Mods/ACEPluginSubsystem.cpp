@@ -1,5 +1,6 @@
 #include "Mods/ACEPluginSubsystem.h"
 #include "Mods/ACEPluginDesktop.h"
+#include "Mods/ACEPluginCatalog.h"
 #include "Mods/ACEPluginPresentation.h"
 #include "Mods/ACEPluginCastMotion.h"
 #include "ACEPluginVM.h"
@@ -97,7 +98,13 @@ namespace
                 {double V=0;if(!Pair.Value->AsObject()->TryGetNumberField(Key,V)||!FMath::IsFinite(V)||V<0||V>MAX_int32||FMath::FloorToDouble(V)!=V)return false;}
             }
         }
-        for(const TCHAR* Key:{TEXT("auto_craft"),TEXT("auto_fellowship"),TEXT("craft_confirm"),TEXT("fellowship_open"),TEXT("fellowship_votes"),TEXT("random_helper_buffs"),TEXT("cast_jiggle"),TEXT("jump_out_wand")})if(O->HasField(Key)&&!O->HasTypedField<EJson::Boolean>(Key))return false;
+        for(const TCHAR* Key:{TEXT("auto_craft"),TEXT("auto_craft_ammo"),TEXT("auto_fellowship"),TEXT("craft_confirm"),TEXT("fellowship_open"),TEXT("fellowship_votes"),TEXT("random_helper_buffs"),TEXT("cast_jiggle"),TEXT("jump_out_wand")})if(O->HasField(Key)&&!O->HasTypedField<EJson::Boolean>(Key))return false;
+        if(O->HasField(TEXT("craft_ammo_minimum")))
+        {
+            double Count=0;
+            if(!O->TryGetNumberField(TEXT("craft_ammo_minimum"),Count)||!FMath::IsFinite(Count)||Count<1
+                ||Count>ACEAutoCraft::MaxAmmoMinimum||Count!=FMath::FloorToDouble(Count))return false;
+        }
         for(const TCHAR* Key:{TEXT("craft_health_kits"),TEXT("craft_health_food"),TEXT("craft_stamina_kits"),TEXT("craft_stamina_food"),TEXT("craft_mana_kits"),TEXT("craft_mana_food"),TEXT("fellowship_capacity"),TEXT("random_helper_interval"),TEXT("debuff_selection")})if(O->HasField(Key))
         {
             const FString Name(Key);const double Low=Name==TEXT("fellowship_capacity")?2:Name==TEXT("random_helper_interval")||Name==TEXT("debuff_selection")?1:0;
@@ -283,6 +290,11 @@ namespace
     {
         for(const TCHAR* Key:{TEXT("give_limit"),TEXT("buy_limit"),TEXT("delay_ms"),TEXT("chest_cycles"),TEXT("chest_delay")})
             if(O->HasField(Key)){double N=0;if(!O->TryGetNumberField(Key,N)||!FMath::IsFinite(N)||N<0||N>100000||FMath::FloorToDouble(N)!=N)return false;}
+        if(O->HasField(TEXT("merge_delay_ms")))
+        {
+            const double Delay=Number(O,TEXT("merge_delay_ms"),-1);
+            if(Delay<0||Delay>5000||FMath::FloorToDouble(Delay)!=Delay)return false;
+        }
         for(const TCHAR* Key:{TEXT("auto_restock"),TEXT("redeem_notes")})if(O->HasField(Key)&&O->Values[Key]->Type!=EJson::Boolean)return false;
         for(const TCHAR* Key:{TEXT("give"),TEXT("buy"),TEXT("sell"),TEXT("key"),TEXT("target"),TEXT("chest"),TEXT("mule1"),TEXT("mule2")})
             for(const TCHAR* Suffix:{TEXT("_name"),TEXT("_file")}){const FString K=FString(Key)+Suffix;if(O->HasField(K)&&(O->Values[*K]->Type!=EJson::String||O->Values[*K]->AsString().Len()>256))return false;}
@@ -312,15 +324,19 @@ void UACEPluginSubsystem::Initialize(FSubsystemCollectionBase& Collection)
     GetGameInstance()->GetSubsystem<UACEClientSubsystem>()->OnAppraisalObserved.AddDynamic(this,&UACEPluginSubsystem::ObserveAppraisal);
     GetGameInstance()->GetSubsystem<UACEClientSubsystem>()->OnChatMessage.AddDynamic(this,&UACEPluginSubsystem::ObservePluginChat);
     GetGameInstance()->GetSubsystem<UACEClientSubsystem>()->OnVitalsUpdated.AddDynamic(this,&UACEPluginSubsystem::ObserveLedgerVitals);
+    if(!GIsAutomationTesting)LegacyRestore=ACEPluginCatalog::FLegacyRestore::Prepare(*this);
     Settings = Read(UserDirectory() / TEXT("settings.json"));
     if (!Settings) Settings = MakeShared<FJsonObject>();
     ApplyPluginTheme();
     UCMLog.Load(UserDirectory()/TEXT("ucm-log.json"));
     Discover();
     Ticker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateUObject(this, &UACEPluginSubsystem::Tick), .5f);
+    ClientBusTicker=FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateUObject(this,&UACEPluginSubsystem::TickClientMessaging),.05f);
 }
 void UACEPluginSubsystem::Deinitialize()
 {
+    LegacyRestore.Reset();
+    FTSTicker::GetCoreTicker().RemoveTicker(ClientBusTicker);ClientBus.Reset();
     SaveItemBuffTimers();
     SaveEquipmentAppraisals();
     RestoreWorldRendering();
@@ -436,9 +452,77 @@ void UACEPluginSubsystem::ValidateItemBuffTimers()
 }
 TSharedPtr<FACEClientPlugin> UACEPluginSubsystem::Find(const FString& Id) const
 { for (const auto& P : Plugins) if (P->Id == Id) return P; return nullptr; }
+TSharedPtr<FACEClientPlugin> UACEPluginSubsystem::ParsePluginManifest(const TSharedPtr<FJsonObject>& M, FString& Error) const
+{
+    Error.Reset();
+    const FString Id = String(M, TEXT("id"));
+    if (!M || !SafeName(Id) || (Number(M, TEXT("api")) != 1 && Number(M, TEXT("api")) != 2)) return nullptr;
+    const TSharedPtr<FJsonObject>* Presentation=nullptr;FString PresentationError;
+    if(M->HasField(TEXT("presentation"))&&(!M->TryGetObjectField(TEXT("presentation"),Presentation)||!ACEPluginPresentation::Valid(*Presentation,PresentationError)))
+    {Error=TEXT("Invalid presentation for ")+Id+TEXT(": ")+PresentationError;return nullptr;}
+    auto P = MakeShared<FACEClientPlugin>(); P->Id = Id; P->Manifest = M; P->Api=int32(Number(M,TEXT("api"),1));
+    P->Name = String(M, TEXT("name"), Id); P->Version = String(M, TEXT("version"));
+    P->Description = String(M, TEXT("description"));
+    P->LocalService = String(M,TEXT("mode"))==TEXT("local");
+    P->Companion = String(M,TEXT("mode"))==TEXT("companion");
+    const TArray<TSharedPtr<FJsonValue>>* Permissions = nullptr;
+    bool Valid = TArray<FString>{TEXT(""),TEXT("automation"),TEXT("companion"),TEXT("local")}.Contains(String(M,TEXT("mode"))) && M->TryGetArrayField(TEXT("permissions"), Permissions);
+    if (Permissions) for (const auto& V : *Permissions)
+    {
+        FString Permission;
+        if(!V || V->Type!=EJson::String || !V->TryGetString(Permission)){Valid=false;continue;}
+        if (Permission != TEXT("identify") && Permission != TEXT("sound") && Permission != TEXT("admin_content") && Permission != TEXT("terrain") && Permission != TEXT("profiles") && Permission != TEXT("data") && Permission != TEXT("chat") && Permission != TEXT("chat_filter") && Permission != TEXT("state") && Permission != TEXT("ui") && Permission != TEXT("markers") && Permission != TEXT("waypoint") && Permission != TEXT("messaging") && Permission != TEXT("client_messaging") && Permission != TEXT("commands") && Permission != TEXT("local_tools") && Permission != TEXT("local_cosmetics") && Permission != TEXT("cast") && Permission != TEXT("combat") && Permission != TEXT("navigation") && Permission != TEXT("inventory") && Permission != TEXT("loot") && Permission != TEXT("say") && Permission != TEXT("fellowship") && Permission != TEXT("confirm")) Valid = false;
+        else P->Permissions.AddUnique(Permission);
+    }
+    if(P->Companion)for(const auto& Permission:P->Permissions)
+        if(!TArray<FString>{TEXT("identify"),TEXT("sound"),TEXT("admin_content"),TEXT("terrain"),TEXT("chat"),TEXT("chat_filter"),TEXT("state"),TEXT("ui"),TEXT("markers"),TEXT("waypoint"),TEXT("messaging"),TEXT("client_messaging"),TEXT("commands"),TEXT("profiles"),TEXT("data"),TEXT("say")}.Contains(Permission))Valid=false;
+    if(P->Api<2&&P->Permissions.Contains(TEXT("client_messaging")))Valid=false;
+    if(P->LocalService)
+    {
+        if(Number(M,TEXT("service_api"))!=1 || !P->Permissions.Contains(TEXT("local_cosmetics"))) Valid=false;
+        for(const auto& Permission:P->Permissions) if(Permission!=TEXT("local_cosmetics")&&Permission!=TEXT("local_tools")) Valid=false;
+        if(String(M,TEXT("service"))==TEXT("local_cosmetics")&&!P->Permissions.Contains(TEXT("local_tools"))) Valid=false;
+    }
+    else if(P->Permissions.Contains(TEXT("local_cosmetics"))||P->Permissions.Contains(TEXT("local_tools"))) Valid=false;
+    if(M->HasField(TEXT("update_interval")))
+    {
+        Valid &= P->Companion && M->HasTypedField<EJson::Number>(TEXT("update_interval"))
+            && M->TryGetNumberField(TEXT("update_interval"),P->UpdateInterval)
+            && FMath::IsFinite(P->UpdateInterval) && P->UpdateInterval>=.5 && P->UpdateInterval<=60;
+    }
+    if(M->HasField(TEXT("snapshot_fields")))
+    {
+        const TArray<TSharedPtr<FJsonValue>>* Fields=nullptr;
+        P->SelectiveSnapshot=true;
+        if(!P->Companion || P->Api<2 || !M->TryGetArrayField(TEXT("snapshot_fields"),Fields) || Fields->Num()>128)Valid=false;
+        else for(const auto& Field:*Fields)
+        {
+            FString Key;
+            if(!Field || Field->Type!=EJson::String || !Field->TryGetString(Key) || Key.IsEmpty() || Key.Len()>64) {Valid=false;break;}
+            for(TCHAR Ch:Key)if(!FChar::IsAlnum(Ch)&&Ch!='_')Valid=false;
+            P->SnapshotFields.Add(Key);
+        }
+    }
+    if(M->HasField(TEXT("chat_history")))Valid&=M->HasTypedField<EJson::Boolean>(TEXT("chat_history"))&&M->TryGetBoolField(TEXT("chat_history"),P->ChatHistory);
+    if(M->HasField(TEXT("chat_subscriptions")))
+    {
+        const TArray<TSharedPtr<FJsonValue>>* Rules=nullptr;
+        P->SelectiveChat=true;
+        Valid&=P->Permissions.Contains(TEXT("chat"))&&M->TryGetArrayField(TEXT("chat_subscriptions"),Rules)&&ValidatePluginChatFilters(*Rules,P->ChatSubscriptions,Error);
+    }
+    if(M->HasField(TEXT("native_panel")))
+    {
+        FString Panel;
+        if(!M->TryGetStringField(TEXT("native_panel"),Panel)||Panel!=TEXT("combat_controls")||P->Api!=2||!P->IsPolicy()||String(M,TEXT("policy"))!=TEXT("ucm"))
+        {Error=TEXT("combat_controls requires an API 2 automation plugin using policy ucm.");return nullptr;}
+    }
+    if (!Valid) { Error = TEXT("Unsupported permissions, snapshot fields, chat subscriptions, update interval or local service API: ") + Id; return nullptr; }
+    return P;
+}
 void UACEPluginSubsystem::Discover()
 {
     ++PluginOrderRevision;
+    PluginWaypoint.Reset();bWaypointLocationsLoaded=false;
     RemoveDesktopDock();
     TMap<FString,uint64> ChatResume;
     for(const auto& P:Plugins)ChatResume.Add(P->Id,P->ChatCursor);
@@ -446,84 +530,56 @@ void UACEPluginSubsystem::Discover()
     AutoCraft.Reset();
     CompanionSession.Reset();CompanionPlayer=0;CompanionServer.Empty();
     const auto Plugin = IPluginManager::Get().FindPlugin(TEXT("ACEClient"));
-    TArray<FString> Roots; if (Plugin) Roots.Add(Plugin->GetBaseDir() / TEXT("ClientMods"));
-    Roots.Add(UserDirectory() / TEXT("Installed"));
+    TArray<FString> Roots;
+#if WITH_DEV_AUTOMATION_TESTS
+    if(GIsAutomationTesting && !bCatalogOnlyTest && Plugin)Roots.Add(Plugin->GetBaseDir()/TEXT("ClientMods"));
+#endif
+    const FString CatalogRoot = UserDirectory() / TEXT("Catalog/Packages");
+    Roots.Add(CatalogRoot);
+    const FString ManualRoot = UserDirectory() / TEXT("Installed");
+    Roots.Add(ManualRoot);
     for (const FString& Root : Roots)
     {
         TArray<FString> Dirs; IFileManager::Get().FindFiles(Dirs, *(Root / TEXT("*")), false, true); Dirs.Sort();
         for (const FString& Dir : Dirs)
         {
-            auto M = Read(Root / Dir / TEXT("plugin.json"));
-            const FString Id = String(M, TEXT("id"));
-            if (!M || !SafeName(Id) || Find(Id) || (Number(M, TEXT("api")) != 1 && Number(M, TEXT("api")) != 2))
-            { Notice += TEXT("Skipped invalid, duplicate, or incompatible plugin: ") + Dir + TEXT("\n"); continue; }
-            const TSharedPtr<FJsonObject>* Presentation=nullptr;FString PresentationError;
-            if(M->HasField(TEXT("presentation"))&&(!M->TryGetObjectField(TEXT("presentation"),Presentation)||!ACEPluginPresentation::Valid(*Presentation,PresentationError)))
-            {Notice+=TEXT("Invalid presentation for ")+Id+TEXT(": ")+PresentationError+TEXT("\n");continue;}
-            auto P = MakeShared<FACEClientPlugin>(); P->Id = Id; P->Manifest = M; P->Api=int32(Number(M,TEXT("api"),1));
-            P->Name = String(M, TEXT("name"), Id); P->Version = String(M, TEXT("version"));
-            P->Description = String(M, TEXT("description")); P->Directory = Root / Dir;
-            P->LocalService = String(M,TEXT("mode"))==TEXT("local");
-            P->Companion = String(M,TEXT("mode"))==TEXT("companion");
-            P->ChatCursor=ChatResume.FindRef(Id);
-            const TArray<TSharedPtr<FJsonValue>>* Permissions = nullptr;
-            bool Valid = TArray<FString>{TEXT(""),TEXT("automation"),TEXT("companion"),TEXT("local")}.Contains(String(M,TEXT("mode"))) && M->TryGetArrayField(TEXT("permissions"), Permissions);
-            if (Permissions) for (const auto& V : *Permissions)
-            {
-                const FString Permission = V->AsString();
-                if (Permission != TEXT("identify") && Permission != TEXT("sound") && Permission != TEXT("admin_content") && Permission != TEXT("terrain") && Permission != TEXT("profiles") && Permission != TEXT("data") && Permission != TEXT("chat") && Permission != TEXT("chat_filter") && Permission != TEXT("state") && Permission != TEXT("ui") && Permission != TEXT("markers") && Permission != TEXT("waypoint") && Permission != TEXT("messaging") && Permission != TEXT("commands") && Permission != TEXT("local_tools") && Permission != TEXT("local_cosmetics") && Permission != TEXT("cast") && Permission != TEXT("combat") && Permission != TEXT("navigation") && Permission != TEXT("inventory") && Permission != TEXT("loot") && Permission != TEXT("say") && Permission != TEXT("fellowship") && Permission != TEXT("confirm")) Valid = false;
-                else P->Permissions.AddUnique(Permission);
-            }
-            if(P->Companion)for(const auto& Permission:P->Permissions)
-                if(!TArray<FString>{TEXT("identify"),TEXT("sound"),TEXT("admin_content"),TEXT("terrain"),TEXT("chat"),TEXT("chat_filter"),TEXT("state"),TEXT("ui"),TEXT("markers"),TEXT("waypoint"),TEXT("messaging"),TEXT("commands"),TEXT("profiles"),TEXT("data"),TEXT("say")}.Contains(Permission))Valid=false;
-            if(P->LocalService)
-            {
-                if(Number(M,TEXT("service_api"))!=1 || !P->Permissions.Contains(TEXT("local_cosmetics"))) Valid=false;
-                for(const auto& Permission:P->Permissions) if(Permission!=TEXT("local_cosmetics")&&Permission!=TEXT("local_tools")) Valid=false;
-                if(String(M,TEXT("service"))==TEXT("local_cosmetics")&&!P->Permissions.Contains(TEXT("local_tools"))) Valid=false;
-            }
-            else if(P->Permissions.Contains(TEXT("local_cosmetics"))||P->Permissions.Contains(TEXT("local_tools"))) Valid=false;
-            if(M->HasField(TEXT("update_interval")))
-            {
-                Valid &= P->Companion && M->HasTypedField<EJson::Number>(TEXT("update_interval"))
-                    && M->TryGetNumberField(TEXT("update_interval"),P->UpdateInterval)
-                    && FMath::IsFinite(P->UpdateInterval) && P->UpdateInterval>=.5 && P->UpdateInterval<=60;
-            }
-            if(M->HasField(TEXT("snapshot_fields")))
-            {
-                const TArray<TSharedPtr<FJsonValue>>* Fields=nullptr;
-                P->SelectiveSnapshot=true;
-                if(!P->Companion || P->Api<2 || !M->TryGetArrayField(TEXT("snapshot_fields"),Fields) || Fields->Num()>128)Valid=false;
-                else for(const auto& Field:*Fields)
-                {
-                    FString Key;
-                    if(!Field || Field->Type!=EJson::String || !Field->TryGetString(Key) || Key.IsEmpty() || Key.Len()>64) {Valid=false;break;}
-                    for(TCHAR Ch:Key)if(!FChar::IsAlnum(Ch)&&Ch!='_')Valid=false;
-                    P->SnapshotFields.Add(Key);
-                }
-            }
-            if(M->HasField(TEXT("chat_history")))Valid&=M->HasTypedField<EJson::Boolean>(TEXT("chat_history"))&&M->TryGetBoolField(TEXT("chat_history"),P->ChatHistory);
-            if(M->HasField(TEXT("chat_subscriptions")))
-            {
-                const TArray<TSharedPtr<FJsonValue>>* Rules=nullptr;FString Error;
-                P->SelectiveChat=true;
-                Valid&=P->Permissions.Contains(TEXT("chat"))&&M->TryGetArrayField(TEXT("chat_subscriptions"),Rules)&&ValidatePluginChatFilters(*Rules,P->ChatSubscriptions,Error);
-            }
-            if (!Valid) { Notice += TEXT("Unsupported permissions, snapshot fields, chat subscriptions, update interval or local service API: ") + Id + TEXT("\n"); continue; }
+            const FString Directory = Root == CatalogRoot ? ACEPluginCatalog::ActiveDirectory(UserDirectory(), Dir) : Root / Dir;
+            if (Directory.IsEmpty()) continue;
+            FString Error;
+            auto P = ParsePluginManifest(Read(Directory / TEXT("plugin.json")), Error);
+            if(P && Root==ManualRoot)
+                if(const auto Managed=Find(P->Id); Managed && FPaths::IsUnderDirectory(Managed->Directory,CatalogRoot))continue;
+            if (!P || Find(P->Id) || (Root == CatalogRoot && !P->Id.Equals(Dir,ESearchCase::CaseSensitive)))
+            { Notice += (Error.IsEmpty() ? TEXT("Skipped invalid, duplicate, or incompatible plugin: ") + Dir : Error) + TEXT("\n"); continue; }
+            const FString Id = P->Id;
+            P->Directory = Directory;
+            P->ChatCursor = ChatResume.FindRef(Id);
+            P->bBundledUCM = Plugin && Dir==TEXT("ucm") && Id==TEXT("ucm") && P->Api==1 &&
+                (Root==Plugin->GetBaseDir()/TEXT("ClientMods")||(Root==CatalogRoot&&IFileManager::Get().FileExists(*(Directory/TEXT("official.txt")))));
             // Bind consent to the actual capability set, including after plugin upgrades.
             P->Permissions.Sort();
             const FString Grant = FString::Join(P->Permissions, TEXT(","));
             P->Enabled = String(Settings, *Id) == TEXT("enabled:") + Grant;
-            if((Id==TEXT("looteditor")||Id==TEXT("waypoint")||Id==TEXT("ucmmicro")||Id==TEXT("wiki")||IsLedger(Id))&&!Settings->HasField(Id))P->Enabled=true;
+            if(P->Permissions.IsEmpty()&&(Id==TEXT("looteditor")||Id==TEXT("waypoint")||Id==TEXT("ucmmicro")||Id==TEXT("wiki")||IsLedger(Id))&&!Settings->HasField(Id))P->Enabled=true;
             P->Profile = Read(P->Directory / TEXT("default.json"));
             if (!P->Profile) P->Profile = MakeShared<FJsonObject>();
             Plugins.Add(P);
-            if(P->LocalService && String(M,TEXT("service"))==TEXT("local_cosmetics")) CreateLocalCosmetic(*P);
+            if(P->LocalService && String(P->Manifest,TEXT("service"))==TEXT("local_cosmetics")) CreateLocalCosmetic(*P);
             const FString Profile = String(Settings, *(Id + TEXT(".profile")), TEXT("Default"));
             if(Id==TEXT("ucm"))InitializeUCMSelection();
             else if(IFileManager::Get().FileExists(*(UserDirectory()/TEXT("Profiles")/Id/(Profile+TEXT(".json")))))LoadProfile(Id, Profile);
         }
     }
+    EditorProfileWorkspace.Reset();
+    if(!Find(TEXT("ucm"))&&Find(TEXT("looteditor"))&&Plugin)
+    {
+        EditorProfileWorkspace=MakeShared<FACEClientPlugin>();
+        EditorProfileWorkspace->Id=TEXT("ucm");
+        EditorProfileWorkspace->Directory=Plugin->GetBaseDir()/TEXT("ClientMods/ucm");
+        EditorProfileWorkspace->Profile=MakeShared<FJsonObject>();
+        InitializeUCMSelection();
+    }
+    LoadWaypointArrowPreference();
     // Discovery must include disabled plugins too. Apply the allowance only to
     // enabled entries, preferring saved choices over newly installed defaults.
     const int32 Limit=GetEnabledPluginLimit();
@@ -597,7 +653,7 @@ bool UACEPluginSubsystem::Start(const FString& Id)
     if(P && P->Running)return true;
     if (!P || !P->Enabled || C->GetSessionState() != EACESessionState::InWorld || !C->GetPlayerVitalsView().bValid || (C->GetPlayerVitalsView().Health <= 0 && !P->Profile->HasField(TEXT("vt_meta"))))
     { Notice = TEXT("Enable the plugin and log into a living character before starting."); return false; }
-    if(Id==TEXT("looteditor")||Id==TEXT("waypoint")||Id==TEXT("ucmmicro")||Id==TEXT("actiondeck")||Id==TEXT("wiki")||IsLedger(Id)){Notice=TEXT("This plugin has no automation to start. Open its window from the plugin bar.");return false;}
+    if(Id==TEXT("looteditor")||Id==TEXT("waypoint")||(Id==TEXT("ucmmicro")&&!P->IsPolicy())||Id==TEXT("actiondeck")||Id==TEXT("wiki")||IsLedger(Id)){Notice=TEXT("This plugin has no automation to start. Open its window from the plugin bar.");return false;}
     if(P->Api>=2&&!ValidatePublicProfile(P->Profile)){Notice=TEXT("Invalid automation profile structures");return false;}
     if (Id == TEXT("ucm") && !P->Running && P->ProfileLinks && !P->ProfileLinks->Values.IsEmpty())
     {
@@ -647,16 +703,16 @@ bool UACEPluginSubsystem::Start(const FString& Id)
     P->CombatTransitionIntent.Reset();P->Running = true; P->ActivityFailure.Reset(); P->Player = C->GetPlayerGuid(); P->Server = C->GetServerName();
     if(P->IsPolicy()){IdleManaVM.Reset();IdleManaOwner.Empty();IdleManaFailed=false;bRouteJoinRequested=true;RouteVisibilityOffset=0;
         bTrackRouteMovement=false;RouteMovementSamples.Reset();bRouteMovementOverflow=false;}
-    if(P->IsPolicy()){CombatTarget=0;PhysicalAttackNextSendAt=0;PhysicalAttackTarget=0;PhysicalAttackOwner.Empty();CombatOutcomes.Empty();ClearBuffRequests();if(!Resume){RuntimeRoute.Reset();RoutePoint=1;}RouteRebuiltAt=0;}
-    CachedSpells.Reset();
+    if(P->IsPolicy()){CombatTarget=0;PhysicalAttackTarget=0;PhysicalAttackOwner.Empty();CombatOutcomes.Empty();ClearBuffRequests();RouteShortcutAnchor.Reset();if(!Resume){RuntimeRoute.Reset();RoutePoint=1;}RouteRebuiltAt=0;}
+    CachedSpellArray.Reset();
     P->LoggedActivity.Empty();P->LoggedRouteStatus.Empty();
     LogUCMEvent(*P,Resume?TEXT("UCM resumed"):TEXT("UCM started"));
     P->NextAction = 0; P->NextDecision=0;P->WaitAction.Empty();P->Status = TEXT("Running"); Notice.Empty(); return true;
 }
-bool UACEPluginSubsystem::RequestForceBuff()
+bool UACEPluginSubsystem::RequestForceBuff(const FString& Owner)
 {
-    auto P=Find(TEXT("ucm"));if(!P)return false;
-    if(ForceBuffRequest)return true; // Repeated clicks must not restart completed families.
+    auto P=CompactPolicy(Owner);if(!P||!P->Permissions.Contains(TEXT("cast")))return false;
+    if(ForceBuffRequest)return PolicyPlugin()==P; // Repeated clicks must not restart completed families.
     const bool WasRunning=P->Running&&!bUCMCommandOnly;
     if(!WasRunning&&!Start(P->Id))return false;
     bForceBuffOnly=!WasRunning;ForceBuffRequest=++ForceBuffSerial;
@@ -708,16 +764,19 @@ bool UACEPluginSubsystem::RunUCMCommand(const FString& Arguments)
     UCMCommands.Add(MakeShared<FJsonValueObject>(Command));P->NextDecision=0;
     Notice=TEXT("Queued ")+ACEVTProfile::NativeCommand(TEXT("/acueucm ")+Args);return true;
 }
-void UACEPluginSubsystem::CancelForceBuff()
+void UACEPluginSubsystem::CancelForceBuff(const FString& Owner)
 {
+    auto P=CompactPolicy(Owner);
+    if(!P||PolicyPlugin()!=P)return;
     ForceBuffRequest=0;
-    if(bForceBuffOnly)Stop(TEXT("ucm"),TEXT("Force Buff cancelled"),true);
+    if(bForceBuffOnly)Stop(P->Id,TEXT("Force Buff cancelled"),true);
     bForceBuffOnly=false;
 }
 void UACEPluginSubsystem::Stop(const FString& Id, const FString& Reason, bool PreserveMeta)
 {
     if (auto P = Find(Id))
     {
+        ResetClientMessaging(*P);
         P->ChatFilters.Reset();
         P->ChatInbox.Empty();P->ChatInboxBytes=0;P->ChatInboxDropped=0;
         const bool OwnsPolicy=P->IsPolicy()&&(P->Running||PolicyPlugin()==P);
@@ -753,7 +812,7 @@ void UACEPluginSubsystem::Stop(const FString& Id, const FString& Reason, bool Pr
         if (FastCastOwner == Id) FastCastOwner.Empty();
         if (OptionalCastOwner == Id) OptionalCastOwner.Empty();
         if(OwnsPolicy)CombatTarget=0;
-        if(PhysicalAttackOwner==Id){PhysicalAttackOwner.Empty();PhysicalAttackTarget=0;PhysicalAttackNextSendAt=0;}
+        if(PhysicalAttackOwner==Id){PhysicalAttackOwner.Empty();PhysicalAttackTarget=0;}
         if (PendingSpellOwner == Id) { PendingSpell=0; PendingSpellOwner.Empty(); PendingSpellActivity.Empty(); }
         if(DeferredBuffOwner==Id){DeferredBuffIntent.Reset();DeferredBuffOwner.Empty();}
         if(!PendingSpell){BuffRetryAt=0;PendingBuffResultDriven=false;}
@@ -761,17 +820,22 @@ void UACEPluginSubsystem::Stop(const FString& Id, const FString& Reason, bool Pr
     }
 }
 void UACEPluginSubsystem::StopAll(const FString& Reason, bool PreserveMeta) { for (const auto& P : Plugins) if (P->Running) Stop(P->Id, Reason, PreserveMeta); }
-FString UACEPluginSubsystem::ProfileJson(const FString& Id) const { auto P = Find(Id); return P ? Encode(P->Profile) : FString(); }
+TSharedPtr<FACEClientPlugin> UACEPluginSubsystem::ProfileOwner(const FString& Id) const
+{
+    if(auto P=Find(Id))return P;
+    return Id==TEXT("ucm")?EditorProfileWorkspace:nullptr;
+}
+FString UACEPluginSubsystem::ProfileJson(const FString& Id) const { auto P = ProfileOwner(Id); return P ? Encode(P->Profile) : FString(); }
 bool UACEPluginSubsystem::SaveProfile(const FString& Id, const FString& Name, const FString& Json, bool bStopRunning)
 {
-    auto P = Find(Id); TSharedPtr<FJsonObject> O;
+    auto P = ProfileOwner(Id); TSharedPtr<FJsonObject> O;
     if (!P || !SafeName(Name) || Json.Len() > 8 * 1024 * 1024 || !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), O) || !O)
     { Notice = TEXT("Use a profile name of letters, numbers, _ or -, and valid JSON (maximum 8 MiB)."); return false; }
     return SaveProfileData(Id,Name,O,bStopRunning);
 }
 bool UACEPluginSubsystem::SaveCurrentProfile(const FString& Id, bool bStopRunning)
 {
-    auto P=Find(Id);if(!P||!P->Profile)return false;
+    auto P=ProfileOwner(Id);if(!P||!P->Profile)return false;
     // Native UCM controls already edited JSON objects. Save only replaces root
     // fields, so an owned root is enough; the rollback baseline remains deep-owned.
     // Avoid formatting, parsing and cloning every unchanged loot condition.
@@ -785,7 +849,7 @@ bool UACEPluginSubsystem::SaveCurrentProfile(const FString& Id, bool bStopRunnin
 }
 bool UACEPluginSubsystem::SaveProfileData(const FString& Id, const FString& Name, TSharedPtr<FJsonObject> O, bool bStopRunning)
 {
-    auto P=Find(Id);if(!P||!O||!SafeName(Name))return false;
+    auto P=ProfileOwner(Id);if(!P||!O||!SafeName(Name))return false;
     if(Id==TEXT("ucm")&&!ValidUCMProfile(O)){Notice=TEXT("Invalid UCM profile: check rule types, name lengths (256 bytes), nonnegative values and minimum/maximum ranges. Routes/states must contain objects and item/spell lists numeric IDs.");return false;}
     if(P->Api>=2&&!ValidatePublicProfile(O)){Notice=TEXT("Invalid public profile structures");return false;}
     if(Id==TEXT("itemtools")&&!ValidItemToolsProfile(O)){Notice=TEXT("Invalid Item Tools quantities or loot rules.");return false;}
@@ -804,7 +868,7 @@ bool UACEPluginSubsystem::SaveProfileData(const FString& Id, const FString& Name
 }
 bool UACEPluginSubsystem::LoadProfile(const FString& Id, const FString& Name)
 {
-    auto P = Find(Id); if (!P || !SafeName(Name)) return false;
+    auto P = ProfileOwner(Id); if (!P || !SafeName(Name)) return false;
     TSharedPtr<FJsonObject> O, Links;
     if (Id == TEXT("ucm"))
     {
@@ -828,13 +892,13 @@ TArray<FString> UACEPluginSubsystem::UCMSectionProfiles(const FString& Section) 
 { return ACEUCMProfiles::List(UserDirectory(), Section); }
 FString UACEPluginSubsystem::UCMSectionName(const FString& Section) const
 {
-    auto P = Find(TEXT("ucm")); FString Name;
+    auto P = ProfileOwner(TEXT("ucm")); FString Name;
     if (P && P->ProfileLinks) P->ProfileLinks->TryGetStringField(Section, Name);
     return Name;
 }
 bool UACEPluginSubsystem::SelectUCMSection(const FString& Section, const FString& Name)
 {
-    auto P = Find(TEXT("ucm")); if (!P) return false;
+    auto P = ProfileOwner(TEXT("ucm")); if (!P) return false;
     auto O = P->Profile, Links = P->ProfileLinks;
     if (!ACEUCMProfiles::Select(UserDirectory(), Section, Name, O, Links, Notice)) return false;
     if (!ValidUCMProfile(O)) { Notice = TEXT("Invalid shared profile data"); return false; }
@@ -849,7 +913,7 @@ bool UACEPluginSubsystem::SelectUCMSection(const FString& Section, const FString
 }
 bool UACEPluginSubsystem::SaveUCMSectionAs(const FString& Section, const FString& Name)
 {
-    auto P = Find(TEXT("ucm")); if (!P || !ValidUCMProfile(P->Profile)) return false;
+    auto P = ProfileOwner(TEXT("ucm")); if (!P || !ValidUCMProfile(P->Profile)) return false;
     if (!ACEUCMProfiles::SafeName(Name) || !ACEUCMProfiles::Sections().Contains(Section))
     { Notice = TEXT("Use up to 64 letters, numbers, spaces, _ or -. Avoid reserved filenames such as CON."); return false; }
     if (IFileManager::Get().FileExists(*(UserDirectory()/TEXT("Profiles")/Section/(Name+TEXT(".json")))))
@@ -861,7 +925,7 @@ bool UACEPluginSubsystem::SaveUCMSectionAs(const FString& Section, const FString
 
 bool UACEPluginSubsystem::NewUCMSection(const FString& Section, const FString& Name)
 {
-    auto P=Find(TEXT("ucm"));if(!P)return false;
+    auto P=ProfileOwner(TEXT("ucm"));if(!P)return false;
     auto Defaults=Read(P->Directory/TEXT("default.json"));
     if(!Defaults||!ValidUCMProfile(Defaults)){Notice=TEXT("Cannot read bundled UCM defaults");return false;}
     if(!ACEUCMProfiles::SaveSectionAs(UserDirectory(),Section,Name,Defaults,Notice))return false;
@@ -871,7 +935,7 @@ bool UACEPluginSubsystem::NewUCMSection(const FString& Section, const FString& N
 }
 bool UACEPluginSubsystem::DeleteUCMSection(const FString& Section, const FString& Name)
 {
-    auto P=Find(TEXT("ucm"));if(!P)return false;
+    auto P=ProfileOwner(TEXT("ucm"));if(!P)return false;
     if(!ACEUCMProfiles::EnsureDefaults(UserDirectory(),Read(P->Directory/TEXT("default.json")),Notice))return false;
     auto Candidate=P->Profile,Links=P->ProfileLinks;
     if(!ACEUCMProfiles::Select(UserDirectory(),Section,TEXT("Default"),Candidate,Links,Notice)||!ValidUCMProfile(Candidate))
@@ -883,7 +947,7 @@ bool UACEPluginSubsystem::DeleteUCMSection(const FString& Section, const FString
 }
 bool UACEPluginSubsystem::InitializeUCMSelection()
 {
-    auto P=Find(TEXT("ucm"));if(!P)return false;
+    auto P=ProfileOwner(TEXT("ucm"));if(!P)return false;
     auto O=Read(P->Directory/TEXT("default.json"));TSharedPtr<FJsonObject> Links=MakeShared<FJsonObject>();
     if(!ACEUCMProfiles::EnsureDefaults(UserDirectory(),O,Notice))return false;
     // Preserve old files and expose their individual sections. Existing linked
@@ -905,7 +969,7 @@ bool UACEPluginSubsystem::InitializeUCMSelection()
 }
 bool UACEPluginSubsystem::ImportUCMSection(const FString& Filename)
 {
-    auto P=Find(TEXT("ucm"));const FString Ext=FPaths::GetExtension(Filename).ToLower();
+    auto P=ProfileOwner(TEXT("ucm"));const FString Ext=FPaths::GetExtension(Filename).ToLower();
     if(!P||(Ext!=TEXT("nav")&&Ext!=TEXT("utl"))||Filename!=FPaths::GetCleanFilename(Filename)||!GetProfileFiles(Ext).Contains(Filename))
     {Notice=TEXT("Choose a .nav or .utl file from the import folder.");return false;}
     if(!ImportedUCMProfiles(GetProfileFolder()/Filename)->Values.IsEmpty())return ReuseUCMImport(GetProfileFolder()/Filename);
@@ -964,7 +1028,7 @@ bool UACEPluginSubsystem::RememberUCMImport(const FString& Source,const TSharedP
 }
 bool UACEPluginSubsystem::ReuseUCMImport(const FString& Source)
 {
-    auto P=Find(TEXT("ucm"));if(!P)return false;
+    auto P=ProfileOwner(TEXT("ucm"));if(!P)return false;
     const auto Refs=ImportedUCMProfiles(Source);if(Refs->Values.IsEmpty())return false;
     auto O=P->Profile,Links=P->ProfileLinks;
     for(const auto& Pair:Refs->Values)if(!ACEUCMProfiles::Select(UserDirectory(),FString(Pair.Key),Pair.Value->AsString(),O,Links,Notice))return false;
@@ -1011,7 +1075,7 @@ TArray<FString> UACEPluginSubsystem::GetProfileFiles(const FString& Extension) c
 }
 bool UACEPluginSubsystem::SelectProfileFile(const FString& Filename)
 {
-    const auto P=Find(TEXT("ucm"));const FString Ext=FPaths::GetExtension(Filename).ToLower();
+    const auto P=ProfileOwner(TEXT("ucm"));const FString Ext=FPaths::GetExtension(Filename).ToLower();
     if(!P||Filename!=FPaths::GetCleanFilename(Filename)||!GetProfileFiles(Ext).Contains(Filename))return false;
     if(Ext==TEXT("nav")||Ext==TEXT("utl"))
     {
@@ -1056,7 +1120,7 @@ bool UACEPluginSubsystem::SelectProfileFile(const FString& Filename)
 }
 bool UACEPluginSubsystem::ClearProfileFile(const FString& Ext)
 {
-    const auto P=Find(TEXT("ucm"));if(!P||(Ext!=TEXT("nav")&&Ext!=TEXT("met")&&Ext!=TEXT("utl")&&Ext!=TEXT("usd")))return false;
+    const auto P=ProfileOwner(TEXT("ucm"));if(!P||(Ext!=TEXT("nav")&&Ext!=TEXT("met")&&Ext!=TEXT("utl")&&Ext!=TEXT("usd")))return false;
     TSharedPtr<FJsonObject> Updated=MakeShared<FJsonObject>(*P->Profile);Updated->RemoveField(Ext+TEXT("_source"));
     if(Ext==TEXT("usd")){const TArray<TSharedPtr<FJsonValue>>* Keys=nullptr;if(Updated->TryGetArrayField(TEXT("usd_keys"),Keys)){const auto Copy=*Keys;for(const auto& Key:Copy)Updated->RemoveField(Key->AsString());}Updated->RemoveField(TEXT("usd_keys"));}
     if(Ext==TEXT("nav")){Updated->SetArrayField(TEXT("route"),{});Updated->SetBoolField(TEXT("navigation"),false);Updated->SetStringField(TEXT("follow_name"),TEXT(""));Updated->SetNumberField(TEXT("follow_id"),0);}
@@ -1077,7 +1141,7 @@ bool UACEPluginSubsystem::ClearProfileFile(const FString& Ext)
 }
 bool UACEPluginSubsystem::ImportLegacyProfile(const FString& Path,const FString& Name)
 {
-    auto P=Find(TEXT("ucm"));if(!P||!SafeName(Name)){Notice=TEXT("Choose an import name using letters, numbers, _ or - (maximum 64).");return false;}
+    auto P=ProfileOwner(TEXT("ucm"));if(!P||!SafeName(Name)){Notice=TEXT("Choose an import name using letters, numbers, _ or - (maximum 64).");return false;}
     if(!ImportedUCMProfiles(Path)->Values.IsEmpty())return ReuseUCMImport(Path);
     auto D=InspectLegacyProfile(Path);if(!D)return false;
     TArray<FString> Issues;auto Converted=ACEVTProfile::ConvertFile(Path,Issues);
@@ -1099,7 +1163,7 @@ bool UACEPluginSubsystem::SaveImportedProfile(const FString& Name,const TSharedP
     Profile->SetStringField(TEXT("import_source"),FPaths::ConvertRelativePathToFull(Source));
     Profile->SetNumberField(TEXT("ucm_format_version"),1);
     if(!ValidUCMProfile(Profile)||Encode(Profile).Len()>8*1024*1024){Notice=TEXT("Converted profile exceeds UCM limits.");return false;}
-    auto P = Find(TEXT("ucm")); if (!P) return false;
+    auto P = ProfileOwner(TEXT("ucm")); if (!P) return false;
     auto O = ACEUCMProfiles::Copy(Profile);
     auto Links = P->ProfileLinks ? ACEUCMProfiles::Copy(P->ProfileLinks) : MakeShared<FJsonObject>();
     auto ImportedLinks=MakeShared<FJsonObject>();
@@ -1123,7 +1187,7 @@ bool UACEPluginSubsystem::SaveImportedProfile(const FString& Name,const TSharedP
 bool UACEPluginSubsystem::MaterializeUCMMetaProfiles(const TSharedPtr<FJsonObject>& Profile,const FString& Name)
 {
     if(!Profile->HasField(TEXT("vt_meta")))return true;
-    auto P=Find(TEXT("ucm"));if(!P)return false;
+    auto P=ProfileOwner(TEXT("ucm"));if(!P)return false;
     auto Defaults=Read(P->Directory/TEXT("default.json"));if(!Defaults)return false;
     const TSharedPtr<FJsonObject>* OldRefs=nullptr;
     auto Refs=Profile->TryGetObjectField(TEXT("meta_profile_refs"),OldRefs)?ACEUCMProfiles::Copy(*OldRefs):MakeShared<FJsonObject>();
@@ -1233,15 +1297,16 @@ bool UACEPluginSubsystem::MaterializeUCMMetaProfiles(const TSharedPtr<FJsonObjec
 }
 bool UACEPluginSubsystem::SaveLootProfile(const FString& Name)
 {
+    const auto Owner=ProfileOwner(TEXT("ucm"));if(!Owner)return false;
     if (Name == UCMSectionName(TEXT("Loot")))
-        return SaveProfile(TEXT("ucm"), Find(TEXT("ucm"))->ProfileName, ProfileJson(TEXT("ucm")));
+        return SaveCurrentProfile(Owner->Id);
     return SaveUCMSectionAs(TEXT("Loot"), Name);
 }
 bool UACEPluginSubsystem::LoadLootProfile(const FString& Name)
 {
     if (UCMSectionProfiles(TEXT("Loot")).Contains(Name)) return SelectUCMSection(TEXT("Loot"), Name);
     // Preserve old standalone loot exports, and migrate them on first selection.
-    const auto P = Find(TEXT("ucm")); if (!P || !SafeName(Name)) return false;
+    const auto P = ProfileOwner(TEXT("ucm")); if (!P || !SafeName(Name)) return false;
     auto O = Read(UserDirectory()/TEXT("LootProfiles")/(Name+TEXT(".json")));
     if (!O || !ValidUCMProfile(O) || !O->HasTypedField<EJson::Array>(TEXT("loot_rules")))
     { Notice = TEXT("Loot profile is missing or invalid"); return false; }
@@ -1264,6 +1329,38 @@ void UACEPluginSubsystem::RecordWaypoint(const FString& Id, const TSharedPtr<FJs
     Points.Add(MakeShared<FJsonValueObject>(Point)); P->Profile->SetArrayField(TEXT("route"), Points);
     SaveCurrentProfile(Id,true);
 }
+
+bool UACEPluginSubsystem::UpdateUCMRoutePointPosition(int32 Index,const TSharedPtr<FJsonObject>& Expected,const FACEPosition& NewPosition)
+{
+    auto P=Find(TEXT("ucm"));
+    const TArray<TSharedPtr<FJsonValue>>* Old=nullptr;
+    if(!P||!Expected||!P->Profile->TryGetArrayField(TEXT("route"),Old)||!Old->IsValidIndex(Index)||(*Old)[Index]->AsObject()!=Expected)
+    {Notice=TEXT("The route changed. Open the waypoint again to edit its position.");return false;}
+    if(!NewPosition.IsValid()||NewPosition.Location.ContainsNaN())
+    {Notice=TEXT("Enter a valid waypoint position.");return false;}
+
+    auto Candidate=MakeShared<FJsonObject>(*P->Profile);
+    auto Points=*Old;
+    auto Replacement=MakeShared<FJsonObject>(*Expected);
+    const auto Coordinates=Position(NewPosition);
+    for(const auto& Field:Coordinates->Values)Replacement->SetField(Field.Key,Field.Value);
+    Points[Index]=MakeShared<FJsonValueObject>(Replacement);
+    Candidate->SetArrayField(TEXT("route"),Points);
+    if(!SaveProfileData(P->Id,P->ProfileName,Candidate,false))return false;
+
+    const FString RuntimeProfile=RuntimeRoute?String(RuntimeRoute,TEXT("profile")):FString();
+    if(!RuntimeRoute||(!RuntimeProfile.IsEmpty()&&RuntimeProfile==UCMSectionName(TEXT("Routes"))))
+    {
+        if(RuntimeRoute)RuntimeRoute->SetArrayField(TEXT("route"),P->Profile->GetArrayField(TEXT("route")));
+        ++RoutePositionRevision;
+        RouteRebuiltAt=0;RouteVisibilityOffset=0;RouteShortcutAnchor.Reset();
+        if(bMovingAlongRoute&&MovementOwner==P->Id){MovementOwner.Empty();MoveExpires=0;}
+        P->NextDecision=0;ScheduleDecisionWake(FPlatformTime::Seconds());
+    }
+    else Notice=TEXT("Point saved. The running meta is using a different route.");
+    return true;
+}
+
 void UACEPluginSubsystem::AddBuff(const FString& Id, int32 SpellId)
 {
     auto P = Find(Id); if (!P) return;
@@ -1274,11 +1371,11 @@ void UACEPluginSubsystem::AddBuff(const FString& Id, int32 SpellId)
     if (!Found) Buffs.Add(MakeShared<FJsonValueNumber>(SpellId));
     P->Profile->SetArrayField(TEXT("buffs"), Buffs); SaveProfile(Id, P->ProfileName, Encode(P->Profile));
 }
-TSharedPtr<FJsonObject> UACEPluginSubsystem::Snapshot()
+TSharedPtr<FJsonObject> UACEPluginSubsystem::Snapshot(bool bEquipmentManaOnly)
 {
     ACE_PROFILE_SCOPE(PluginSnapshot);
     TRACE_CPUPROFILER_EVENT_SCOPE(ACEPluginSnapshotCommon);
-    if(CompanionReadBatch && CompanionReadBatch->Data)
+    if(!bEquipmentManaOnly && CompanionReadBatch && CompanionReadBatch->Data)
         return MakeShared<FJsonObject>(*CompanionReadBatch->Data);
     auto O = MakeShared<FJsonObject>(); auto* C = GetGameInstance()->GetSubsystem<UACEClientSubsystem>();
     auto* D = GetGameInstance()->GetSubsystem<UACEDatSubsystem>(); const auto& V = C->GetPlayerVitalsView();
@@ -1316,57 +1413,11 @@ TSharedPtr<FJsonObject> UACEPluginSubsystem::Snapshot()
     }
     O->SetBoolField(TEXT("moving"), !MovementOwner.IsEmpty() || (!FastCastOwner.IsEmpty() && FastCastStarted) || (!OptionalCastOwner.IsEmpty() && OptionalCastStarted));
     O->SetNumberField(TEXT("heading"),PC&&PC->GetPawn()?PC->GetPawn()->GetActorRotation().Yaw:0);
-    const auto Known = C->GetKnownSpells(); TSet<int32> KnownIds(Known);
-    auto SpellIds=Known;
-    // Profile references may be a higher tier learned by a different character.
-    // Include their DAT family metadata, but never treat them as castable.
-    for(const auto& P:Plugins)if(P->Running && !P->LocalService && !P->Companion)
-    {
-        const TArray<TSharedPtr<FJsonValue>>* Buffs=nullptr;
-        for(const TCHAR* Key:{TEXT("buffs"),TEXT("excluded_buff_spells")})
-            if(P->Profile->TryGetArrayField(Key,Buffs))for(const auto& Buff:*Buffs)SpellIds.AddUnique(int32(Buff->AsNumber()));
-        for(const TCHAR* Key:{TEXT("buff_items"),TEXT("item_buff_targets")})
-            if(P->Profile->TryGetArrayField(Key,Buffs))for(const auto& Buff:*Buffs)if(Buff->Type==EJson::Object)SpellIds.AddUnique(int32(Number(Buff->AsObject(),TEXT("spell"))));
-    }
-    SpellIds.Sort();
-    const int32 SkillIds[] = {0,34,33,32,31,43}; TArray<int32> SchoolSkills; SchoolSkills.Init(0,UE_ARRAY_COUNT(SkillIds));
-    for(const auto& Entry:V.Skills)if(Entry.AdvancementClass>=2)
-        for(int32 School=1;School<SchoolSkills.Num();++School)if(Entry.SkillId==SkillIds[School])SchoolSkills[School]=Entry.Current;
-    const uint64 Revision=C->GetSession()?C->GetSession()->GetSpellDataRevision():0;
-    if(CachedSpells.IsEmpty() || CachedSpellIds!=SpellIds || CachedSchoolSkills!=SchoolSkills || Revision!=CachedSpellRevision)
-    {
-    CachedSpells.Reset();CachedSpellIds=SpellIds;CachedSchoolSkills=SchoolSkills;CachedSpellRevision=Revision;
-    CachedKnownSpellValues.Reset(Known.Num());for(int32 Id:Known)CachedKnownSpellValues.Add(MakeShared<FJsonValueNumber>(Id));
-    for (int32 Id : SpellIds)
-    {
-        uint32 School = 0, Power = 0, Category = 0, Flags = 0; double Duration = 0;
-        if (!D->TryGetPluginSpellInfo(Id, School, Power, Category, Flags, Duration)) continue;
-        auto S = MakeShared<FJsonObject>(); S->SetNumberField(TEXT("id"), Id);
-        S->SetBoolField(TEXT("known"), KnownIds.Contains(Id));
-        TMap<FString,int32> ScarabCounts;auto Scarabs=MakeShared<FJsonObject>();
-        S->SetBoolField(TEXT("components_known"),D->TryGetPluginSpellScarabs(Id,ScarabCounts));
-        for(const auto& Pair:ScarabCounts)Scarabs->SetNumberField(Pair.Key,Pair.Value);
-        S->SetObjectField(TEXT("scarabs"),Scarabs);
-        uint32 Level=0,LevelSchool=0;D->TryGetSpellSchoolAndLevel(Id,LevelSchool,Level);
-        S->SetNumberField(TEXT("level"),Level);
-        S->SetNumberField(TEXT("school"), School); S->SetNumberField(TEXT("power"), Power); S->SetNumberField(TEXT("category"), Category);
-        FString SpellName;uint32 Icon=0,TargetFlags=0,TargetType=0;bool Projectile=false;
-        D->TryGetSpellInfo(Id,SpellName,Icon);D->TryGetRetailSpellTargeting(Id,TargetFlags,TargetType,Projectile);
-        S->SetStringField(TEXT("name"),SpellName);S->SetNumberField(TEXT("icon"),Icon);
-        S->SetNumberField(TEXT("target_type"),TargetType);S->SetNumberField(TEXT("flags"),Flags);
-        S->SetNumberField(TEXT("duration"),Duration);S->SetBoolField(TEXT("projectile"),Projectile);
-        S->SetBoolField(TEXT("beneficial"),(Flags&4)!=0);S->SetBoolField(TEXT("caster_target"),(Flags&8)!=0);
-        S->SetBoolField(TEXT("self_buff"), (Flags & 8) && (Flags & 4) && Duration > 0);
-        S->SetNumberField(TEXT("skill"), SchoolSkills.IsValidIndex(School)?SchoolSkills[School]:0);
-        CachedSpells.Add(MakeShared<FJsonValueObject>(S));
-    }
-    }
-    O->SetArrayField(TEXT("spells"), CachedSpells);
-    O->SetArrayField(TEXT("known_spells"),CachedKnownSpellValues);
     TArray<TSharedPtr<FJsonValue>> Enchantments,Harmful;auto Cooldowns=MakeShared<FJsonObject>();
     for (const auto& E : C->GetActiveEnchantments(true))
     {
         if(E.bCooldown)Cooldowns->SetNumberField(FString::FromInt(uint32(E.SpellId)&0x7fff),E.Duration<0?1.e9:FMath::Max(0.,E.Duration+E.StartTime-(FPlatformTime::Seconds()-E.ReceivedAt)));
+        if(bEquipmentManaOnly)continue;
         if(!E.bCooldown&&!E.bBeneficial&&E.Duration>=0)
         {
             uint32 School=0,Power=0,Category=0,Flags=0;double Duration=0;
@@ -1387,6 +1438,69 @@ TSharedPtr<FJsonObject> UACEPluginSubsystem::Snapshot()
     O->SetArrayField(TEXT("enchantments"), Enchantments);
     O->SetArrayField(TEXT("harmful_enchantments"),Harmful);
     O->SetObjectField(TEXT("cooldowns"),Cooldowns);
+    if(bEquipmentManaOnly)
+    {
+        O->SetNumberField(TEXT("player"),uint32(C->GetPlayerGuid()));
+        O->SetNumberField(TEXT("action_serial"),ActionSerial);
+        O->SetArrayField(TEXT("action_events"),ActionOutcomes);
+        O->SetBoolField(TEXT("jumping"),PC && PC->IsPluginJumpPending());
+        ExtendInventorySnapshot(O);
+        return O;
+    }
+    const auto Known = C->GetKnownSpells(); TSet<int32> KnownIds(Known);
+    auto SpellIds=Known;
+    // Profile references may be a higher tier learned by a different character.
+    // Include their DAT family metadata, but never treat them as castable.
+    for(const auto& P:Plugins)if(P->Running && !P->LocalService && !P->Companion)
+    {
+        const TArray<TSharedPtr<FJsonValue>>* Buffs=nullptr;
+        for(const TCHAR* Key:{TEXT("buffs"),TEXT("excluded_buff_spells")})
+            if(P->Profile->TryGetArrayField(Key,Buffs))for(const auto& Buff:*Buffs)SpellIds.AddUnique(int32(Buff->AsNumber()));
+        for(const TCHAR* Key:{TEXT("buff_items"),TEXT("item_buff_targets")})
+            if(P->Profile->TryGetArrayField(Key,Buffs))for(const auto& Buff:*Buffs)if(Buff->Type==EJson::Object)SpellIds.AddUnique(int32(Number(Buff->AsObject(),TEXT("spell"))));
+    }
+    SpellIds.Sort();
+    const int32 SkillIds[] = {0,34,33,32,31,43}; TArray<int32> SchoolSkills; SchoolSkills.Init(0,UE_ARRAY_COUNT(SkillIds));
+    for(const auto& Entry:V.Skills)if(Entry.AdvancementClass>=2)
+        for(int32 School=1;School<SchoolSkills.Num();++School)if(Entry.SkillId==SkillIds[School])SchoolSkills[School]=Entry.Current;
+    const uint64 Revision=C->GetSession()?C->GetSession()->GetSpellDataRevision():0;
+    const uint32 FocusMask=D->GetPlayerSpellFocusMask();
+    if(!CachedSpellArray || CachedSpellIds!=SpellIds || CachedSchoolSkills!=SchoolSkills || Revision!=CachedSpellRevision || FocusMask!=CachedSpellFocusMask)
+    {
+    TArray<TSharedPtr<FJsonValue>> Spells; Spells.Reserve(SpellIds.Num());
+    CachedSpellIds=SpellIds;CachedSchoolSkills=SchoolSkills;CachedSpellRevision=Revision;CachedSpellFocusMask=FocusMask;
+    CachedKnownSpellValues.Reset(Known.Num());for(int32 Id:Known)CachedKnownSpellValues.Add(MakeShared<FJsonValueNumber>(Id));
+    for (int32 Id : SpellIds)
+    {
+        uint32 School = 0, Power = 0, Category = 0, Flags = 0; double Duration = 0;
+        if (!D->TryGetPluginSpellInfo(Id, School, Power, Category, Flags, Duration)) continue;
+        auto S = MakeShared<FJsonObject>(); S->SetNumberField(TEXT("id"), Id);
+        S->SetBoolField(TEXT("known"), KnownIds.Contains(Id));
+        TMap<FString,int32> ScarabCounts;auto Scarabs=MakeShared<FJsonObject>();
+        D->TryGetPluginSpellScarabs(Id,ScarabCounts);
+        for(const auto& Pair:ScarabCounts)Scarabs->SetNumberField(Pair.Key,Pair.Value);
+        S->SetObjectField(TEXT("scarabs"),Scarabs);
+        TMap<FString,int32> ComponentCounts;auto Components=MakeShared<FJsonObject>();
+        S->SetBoolField(TEXT("components_known"),D->TryGetPluginSpellComponents(Id,School<32&&(FocusMask&(1u<<School)),ComponentCounts));
+        for(const auto& Pair:ComponentCounts)Components->SetNumberField(Pair.Key,Pair.Value);
+        S->SetObjectField(TEXT("components"),Components);
+        uint32 Level=0,LevelSchool=0;D->TryGetSpellSchoolAndLevel(Id,LevelSchool,Level);
+        S->SetNumberField(TEXT("level"),Level);
+        S->SetNumberField(TEXT("school"), School); S->SetNumberField(TEXT("power"), Power); S->SetNumberField(TEXT("category"), Category);
+        FString SpellName;uint32 Icon=0,TargetFlags=0,TargetType=0;bool Projectile=false;
+        D->TryGetSpellInfo(Id,SpellName,Icon);D->TryGetRetailSpellTargeting(Id,TargetFlags,TargetType,Projectile);
+        S->SetStringField(TEXT("name"),SpellName);S->SetNumberField(TEXT("icon"),Icon);
+        S->SetNumberField(TEXT("target_type"),TargetType);S->SetNumberField(TEXT("flags"),Flags);
+        S->SetNumberField(TEXT("duration"),Duration);S->SetBoolField(TEXT("projectile"),Projectile);
+        S->SetBoolField(TEXT("beneficial"),(Flags&4)!=0);S->SetBoolField(TEXT("caster_target"),(Flags&8)!=0);
+        S->SetBoolField(TEXT("self_buff"), (Flags & 8) && (Flags & 4) && Duration > 0);
+        S->SetNumberField(TEXT("skill"), SchoolSkills.IsValidIndex(School)?SchoolSkills[School]:0);
+        Spells.Add(MakeShared<FJsonValueObject>(S));
+    }
+    CachedSpellArray=MakeShared<FJsonValueArray>(MoveTemp(Spells));
+    }
+    O->SetField(TEXT("spells"), CachedSpellArray);
+    O->SetArrayField(TEXT("known_spells"),CachedKnownSpellValues);
     const auto Selection=C->GetSelectedObject();
     const int32 Dead=Selection.bShowHealth && Selection.HealthFraction<=0 ? Selection.Guid:0;
     const int32 Target = PC ? PC->FindNearbyTarget(true,0,Dead) : 0; FACEWorldObject Obj;
@@ -1540,7 +1654,18 @@ void UACEPluginSubsystem::TickIdleEquipmentMana()
         if(Enabled&&!Plugins.ContainsByPredicate([](const auto& Other){return Other->Running&&!Other->LocalService&&!Other->Companion;})&&Now>=NextIdleManaDecision)
         {
             NextIdleManaDecision=Now+2;
-            const uint32 Hash=GetTypeHash(Encode(P->Profile));
+            // A stopped API 2 policy runs the stock mana service in a separate VM.
+            const bool StockRecharge=P->bBundledUCM || P->Api>=2;
+            auto Profile=MakeShared<FJsonObject>();
+            if(StockRecharge)
+            {
+                for(const TCHAR* Key:{TEXT("item_mana"),TEXT("item_mana_threshold"),TEXT("fill_mana_stones"),TEXT("mana_tank_minimum"),
+                    TEXT("consumables"),TEXT("assist_items"),TEXT("weapon_items"),TEXT("weapons"),TEXT("item_buff_targets"),
+                    TEXT("melee_weapon"),TEXT("melee_secondary_equip"),TEXT("buff_items")})
+                    if(const auto* Value=P->Profile->Values.Find(Key))Profile->SetField(Key,*Value);
+            }
+            else *Profile=*P->Profile;
+            const uint32 Hash=GetTypeHash(Encode(Profile));
             if(IdleManaOwner!=P->Id||IdleManaSession.Pin()!=C->GetSession()||IdleManaPlayer!=C->GetPlayerGuid()||Hash!=IdleManaProfileHash)
             {if(auto Previous=Find(IdleManaOwner))Previous->CombatTransitionIntent.Reset();P->CombatTransitionIntent.Reset();IdleManaOwner=P->Id;IdleManaVM.Reset();IdleManaFailed=false;IdleManaSession=C->GetSession();IdleManaPlayer=C->GetPlayerGuid();IdleManaProfileHash=Hash;}
             if(!IdleManaFailed)
@@ -1557,12 +1682,12 @@ void UACEPluginSubsystem::TickIdleEquipmentMana()
                 if(!IdleManaFailed&&P->CombatTransitionIntent)UpdateCombatTransition(*P);
                 else if(!IdleManaFailed&&!InventoryInteractionPending())
                 {
-                    auto Profile=MakeShared<FJsonObject>(*P->Profile);Profile->RemoveField(TEXT("vt_library"));Profile->SetBoolField(TEXT("ucm_mana_only"),true);
+                    Profile->RemoveField(TEXT("vt_library"));Profile->SetBoolField(TEXT("ucm_mana_only"),true);
                     // Operational failures use the same bounded activity retry
                     // as running UCM; only a VM error disables this service.
                     if(P->ActivityFailure){Profile->SetObjectField(TEXT("ucm_activity_failure"),P->ActivityFailure);P->ActivityFailure.Reset();}
                     TSharedPtr<FJsonObject> Intent;
-                    if(!IdleManaVM->Step(Snapshot(),Profile,Intent,Error))IdleManaFailed=true;
+                    if(!IdleManaVM->Step(Snapshot(StockRecharge),Profile,Intent,Error,StockRecharge))IdleManaFailed=true;
                     else if(Intent)
                     {
                         const FString Action=String(Intent,TEXT("action"));
@@ -1582,6 +1707,7 @@ bool UACEPluginSubsystem::Tick(float)
 {
     ACE_PROFILE_SCOPE(Plugins);
     TickPluginPreview();
+    if(LegacyRestore)LegacyRestore->Tick(*this);
     TickLocalServices();
     TickLootInspection();
     if(FPlatformTime::Seconds()>=NextUCMLogSave){NextUCMLogSave=FPlatformTime::Seconds()+10;FlushUCMLog();}
@@ -1627,6 +1753,26 @@ bool UACEPluginSubsystem::Tick(float)
         // UCM cannot issue a second action while the first is pending. Avoid
         // copying a large spellbook/inventory into Lua just to return "waiting".
         RefreshActionWait(*P);
+        auto* PC=Cast<AACEPlayerController>(GetGameInstance()->GetFirstLocalPlayerController());
+        if(P->IsPolicy()&&PC)
+        {
+            // MoveTo and target death/deletion can arrive in either order. The
+            // death callback alone cannot release a charge that arrives later;
+            // a deleted target also never reaches the controller's arrival or
+            // stalled-movement checks. Reconcile before the approach gate so
+            // a new spawn can be selected without stopping/restarting UCM.
+            const int32 ApproachTarget=PC->GetCombatApproachTarget();FACEWorldObject Target;
+            if(ApproachTarget&&(!C->GetWorldObject(ApproachTarget,Target)||Target.bDying||DefeatedTargets.Contains(ApproachTarget)))
+            {
+                PC->EndCombatApproachTo(ApproachTarget);ReleaseCombatTarget(ApproachTarget);P->NextDecision=0;
+                LogUCMEvent(*P,FString::Printf(TEXT("Released obsolete combat approach to 0x%08X; selecting next activity"),uint32(ApproachTarget)));
+            }
+        }
+        // Check authoritative corpse/equipment receipts cheaply at the work cadence.
+        // The action/busy gates below still prevent Lua snapshot construction
+        // and dispatch until the operation finishes (or its timeout expires).
+        if(P->WaitAction==TEXT("loot")||P->WaitAction==TEXT("open_corpse")||P->WaitAction==TEXT("equip"))
+            ScheduleDecisionWake(FPlatformTime::Seconds()+.05);
         if(FPlatformTime::Seconds()<P->NextDecision)
         {
             // An event wake can arrive before a short decision/action gate.
@@ -1634,16 +1780,29 @@ bool UACEPluginSubsystem::Tick(float)
             ScheduleDecisionWake(FMath::Max(P->NextDecision,P->NextAction));
             continue;
         }
-        auto* PC=Cast<AACEPlayerController>(GetGameInstance()->GetFirstLocalPlayerController());
         if(PC&&!PC->IsUseApproachActive())UseApproachOwner.Empty();
         if(P->IsPolicy() && !(UCMCraft&&UCMCraft->Selected!=INDEX_NONE) && !P->Profile->HasField(TEXT("vt_meta")) && !CanPauseLootApproach(*P) && (C->IsUseBusy() || PendingSpell || FPlatformTime::Seconds()<P->NextAction || (PC&&PC->IsUseApproachActive())))
         {
+            // Do not leave a stale idle label on screen while a real action
+            // owns the gate; this also makes stalled-session reports useful.
+            if(P->Status.StartsWith(TEXT("Ready -")))
+            {
+                if(PendingSpell)P->Status=TEXT("Waiting for spell completion");
+                else if(C->IsUseBusy())P->Status=TEXT("Waiting for game action");
+                else if(PC&&PC->IsUseApproachActive())P->Status=TEXT("Waiting for approach to finish");
+            }
             if(FPlatformTime::Seconds()<P->NextAction)ScheduleDecisionWake(P->NextAction);
             continue;
         }
         TSharedPtr<FJsonObject> Intent; FString Error;
         auto TickProfile=MakeShared<FJsonObject>(*P->Profile);TickProfile->RemoveField(TEXT("vt_library"));
         if(P->IsPolicy()){TickProfile->SetArrayField(TEXT("ucm_commands"),UCMCommands);TickProfile->SetBoolField(TEXT("ucm_command_only"),bUCMCommandOnly);UCMCommands.Reset();}
+        if(P->Id==TEXT("ucm"))
+        {
+            TickProfile->SetNumberField(TEXT("route_position_revision"),RoutePositionRevision);
+            const FString RuntimeProfile=RuntimeRoute?String(RuntimeRoute,TEXT("profile")):FString();
+            TickProfile->SetBoolField(TEXT("route_position_sync"),!RuntimeProfile.IsEmpty()&&RuntimeProfile==UCMSectionName(TEXT("Routes")));
+        }
         TickProfile->SetBoolField(TEXT("ucm_resume"),P->ResumeMetaPending);P->ResumeMetaPending=false;
         if(P->ActivityFailure){TickProfile->SetObjectField(TEXT("ucm_activity_failure"),P->ActivityFailure);if(P->Api<2)P->ActivityFailure.Reset();}
         if(P->Id==TEXT("itemtools"))
@@ -1664,7 +1823,7 @@ bool UACEPluginSubsystem::Tick(float)
             ExtendUCMCraftSnapshot(PolicySnapshot);
             ExtendUCMCombatSnapshot(PolicySnapshot);
         }
-        if (!P->VM->Step(PolicySnapshot, TickProfile, Intent, Error)) { Stop(P->Id, TEXT("Script error: ") + Error); continue; }
+        if (!P->VM->Step(PolicySnapshot, TickProfile, Intent, Error, P->bBundledUCM)) { Stop(P->Id, TEXT("Script error: ") + Error); continue; }
         if(P->IsPolicy()){RouteMovementSamples.Reset();bRouteMovementOverflow=false;FollowMovementSamples.Reset();bFollowMovementOverflow=false;}
         if (Intent)
         {
@@ -1674,8 +1833,17 @@ bool UACEPluginSubsystem::Tick(float)
         if(P->Api>=2 && FPlatformTime::Seconds()>=P->NextStateSave){FlushPluginState(*P);P->NextStateSave=FPlatformTime::Seconds()+5;}
         // Idle/blocked policies need not rebuild world sight and inventory every frame.
         bool ContinueWork=false;if(Intent)Intent->TryGetBoolField(TEXT("continue_work"),ContinueWork);
-        P->NextDecision=FPlatformTime::Seconds()+(ContinueWork||CombatTarget?.05:.25);
-        if(ContinueWork||CombatTarget||!PhysicalAttackOwner.IsEmpty())ScheduleDecisionWake(FMath::Max(P->NextDecision,P->NextAction));
+        // An accepted, nonblocking work item (for example a pipelined corpse
+        // appraisal or closing a corpse) can continue on the very next frame.
+        // Polls with no new action stay bounded; receipts wake them immediately.
+        const bool WorkDispatched=ContinueWork&&Intent&&!String(Intent,TEXT("action")).IsEmpty();
+        const double DecisionTime=FPlatformTime::Seconds();
+        P->NextDecision=DecisionTime+(WorkDispatched?0.:ContinueWork||CombatTarget?.05:.25);
+        const double MergeResumeAt=P->Id==TEXT("itemtools")&&Intent?Number(Intent,TEXT("merge_resume_at")):0.;
+        if(MergeResumeAt>0)P->NextDecision=FMath::Clamp(MergeResumeAt,DecisionTime,DecisionTime+5.);
+        // Keep idle acquisition at the policy's own cadence (VT polls at 293ms),
+        // rather than silently falling back to the 500ms maintenance ticker.
+        if(P->IsPolicy()||ContinueWork||MergeResumeAt>0||CombatTarget||!PhysicalAttackOwner.IsEmpty())ScheduleDecisionWake(FMath::Max(P->NextDecision,P->NextAction));
     }
     return true;
 }
@@ -1725,15 +1893,18 @@ void UACEPluginSubsystem::ReportActivityFailure(FACEClientPlugin& P, const TShar
 void UACEPluginSubsystem::Execute(FACEClientPlugin& P, const TSharedPtr<FJsonObject>& I)
 {
     if(CompanionReadBatch)CompanionReadBatch->Reset();
-    if(P.Id==TEXT("ucm"))I->TryGetStringField(TEXT("fellowship_status"),FellowshipManagerStatus);
-    if(P.Id==TEXT("ucm"))
+    if(P.IsPolicy()&&P.Permissions.Contains(TEXT("fellowship")))I->TryGetStringField(TEXT("fellowship_status"),FellowshipManagerStatus);
+    if(P.IsPolicy())
     {
         const TSharedPtr<FJsonObject>* Services=nullptr;
         if(I->TryGetObjectField(TEXT("services_profile"),Services))
         {
             UCMServicesProfile=*Services;bool Enabled=false;
             UCMServicesProfile->TryGetBoolField(TEXT("auto_fellowship"),Enabled);if(!Enabled){FellowshipTells.Reset();FellowshipManagerStatus.Empty();}
-            Enabled=false;UCMServicesProfile->TryGetBoolField(TEXT("auto_craft"),Enabled);if(!Enabled)UCMCraft.Reset();
+            bool Supplies=false,Ammo=false;
+            UCMServicesProfile->TryGetBoolField(TEXT("auto_craft"),Supplies);
+            UCMServicesProfile->TryGetBoolField(TEXT("auto_craft_ammo"),Ammo);
+            if(!Supplies&&!Ammo)UCMCraft.Reset();
         }
     }
     if(InventoryInteractionPending())return;
@@ -1748,6 +1919,17 @@ void UACEPluginSubsystem::Execute(FACEClientPlugin& P, const TSharedPtr<FJsonObj
         bTrackRouteMovement=false;I->TryGetBoolField(TEXT("route_track_movement"),bTrackRouteMovement);
     }
     if(P.IsPolicy() && I->HasField(TEXT("route_point")))RoutePoint=FMath::Clamp(int32(Number(I,TEXT("route_point"),1)),1,2049);
+    if(P.IsPolicy()&&P.Permissions.Contains(TEXT("navigation")))
+    {
+        RouteShortcutAnchor.Reset();
+        const double Cell=Number(I,TEXT("route_shortcut_cell"));
+        if(Cell>=1&&Cell<=MAX_uint32)
+        {
+            FACEPosition Anchor;Anchor.CellId=int32(uint32(Cell));
+            Anchor.Location=FVector(Number(I,TEXT("route_shortcut_x")),Number(I,TEXT("route_shortcut_y")),Number(I,TEXT("route_shortcut_z")));
+            if(!Anchor.Location.ContainsNaN())RouteShortcutAnchor=Anchor;
+        }
+    }
     if(P.IsPolicy()&&I->HasField(TEXT("runtime_route")))
     {
         const TArray<TSharedPtr<FJsonValue>>* Route=nullptr;
@@ -1762,12 +1944,13 @@ void UACEPluginSubsystem::Execute(FACEClientPlugin& P, const TSharedPtr<FJsonObj
             {ReportActivityFailure(P,I,Notice);return;}
             P.Profile=Updated;P.ProfileLinks=Links;P.ProfileBaseline=ACEUCMProfiles::Copy(Updated);
         }
-        RuntimeRoute=MakeShared<FJsonObject>();RuntimeRoute->SetArrayField(TEXT("route"),*Route);RouteRebuiltAt=0;MovementOwner.Empty();MoveExpires=0;
+        RuntimeRoute=MakeShared<FJsonObject>();RuntimeRoute->SetArrayField(TEXT("route"),*Route);RuntimeRoute->SetStringField(TEXT("profile"),RouteProfile);
+        RouteRebuiltAt=0;MovementOwner.Empty();MoveExpires=0;
         bool Loop=false,Reverse=false;I->TryGetBoolField(TEXT("runtime_loop_route"),Loop);I->TryGetBoolField(TEXT("runtime_reverse_route"),Reverse);
         RuntimeRoute->SetBoolField(TEXT("loop_route"),Loop);RuntimeRoute->SetBoolField(TEXT("reverse_route"),Reverse);
     }
     const FString MetaState=String(I,TEXT("meta_state"));
-    if(P.Id==TEXT("ucm") && P.Permissions.Contains(TEXT("loot")))
+    if(P.IsPolicy() && P.Permissions.Contains(TEXT("loot")))
     {
         const double Completed=Number(I,TEXT("completed_corpse"));
         if(Completed>0 && Completed<=MAX_uint32 && FMath::FloorToDouble(Completed)==Completed)
@@ -1905,12 +2088,13 @@ void UACEPluginSubsystem::Execute(FACEClientPlugin& P, const TSharedPtr<FJsonObj
     if (!P.Permissions.Contains(Action==TEXT("attack_bar")?TEXT("combat"):Action==TEXT("craft")?TEXT("inventory"):Permission)) { ReportActivityFailure(P,I, TEXT("Action not permitted: ") + Action); return; }
     auto* C = GetGameInstance()->GetSubsystem<UACEClientSubsystem>();
     auto* PC = Cast<AACEPlayerController>(GetGameInstance()->GetFirstLocalPlayerController());
-    if (!PC || !C->GetSession() || (C->IsUseBusy() && Action!=TEXT("confirm")&&Action!=TEXT("craft")) || PC->IsWorldTransitionActive()) return;
+    if (!PC || !C->GetSession() || PendingSpell || (C->IsUseBusy() && Action!=TEXT("confirm")&&Action!=TEXT("craft")) || PC->IsWorldTransitionActive()) return;
     const double Now = FPlatformTime::Seconds();
     if (Now < P.NextAction || P.CombatTransitionIntent) return;
-    // Steering does not send a use/cast action. Reserving the action throttle
-    // here blocked the arrival wake and stopped at every short return segment.
-    P.NextAction = (Action==TEXT("move") || Action==TEXT("face")) ? Now : Now + .5;
+    // Steering and combat use their own readiness checks. An obsolete/blocked
+    // target must not add a half-second cooldown before selecting another one.
+    // The policy's decision cadence still bounds repeated invalid requests.
+    P.NextAction = (Action==TEXT("move") || Action==TEXT("face") || Action==TEXT("attack") || Action==TEXT("cast")) ? Now : Now + .5;
     P.WaitAction.Empty();
     if(P.IsPolicy()&&Action==TEXT("identify")&&String(I,TEXT("activity"))==TEXT("combat"))
     {
@@ -1970,7 +2154,7 @@ void UACEPluginSubsystem::Execute(FACEClientPlugin& P, const TSharedPtr<FJsonObj
         if(C->GetWorldObject(Id,Target)&&(Target.IsSelectableWorldObject()||IsOwnedPluginItem(Target)))C->SelectObject(Id);
         else ReportActivityFailure(P,I,TEXT("Meta selection target disappeared"));return;
     }
-    if(Action==TEXT("cancel_attack")){PhysicalAttackUntil=Now+2;PhysicalAttackNextSendAt=0;CombatTarget=0;C->GetSession()->SendCancelAttack();P.NextAction=Now;return;}
+    if(Action==TEXT("cancel_attack")){PhysicalAttackUntil=Now+2;PhysicalAttackTarget=0;PhysicalAttackOwner.Empty();CombatTarget=0;C->GetSession()->SendCancelAttack();P.NextAction=Now;return;}
     if(Action==TEXT("combat_mode")){const int Mode=int(Number(I,TEXT("mode")));if(Mode==1||Mode==2||Mode==4||Mode==8)if(PrepareCombatAction(P,I,Mode))P.NextAction=Now;return;}
     if(Action==TEXT("attack_bar")){if(PC)PC->SetPluginAttackPower(Number(I,TEXT("power")));return;}
     if(Action==TEXT("logout")){Stop(P.Id,TEXT("Logged out by meta"));C->Logout();return;}
@@ -2025,6 +2209,7 @@ void UACEPluginSubsystem::Execute(FACEClientPlugin& P, const TSharedPtr<FJsonObj
         // Between decisions, latch arrival so a small correction cannot turn
         // the player back toward the waypoint that was just reached.
         bMoveArrived=false;
+        bMovingAlongRoute=P.IsPolicy()&&P.Permissions.Contains(TEXT("navigation"))&&(Status.StartsWith(TEXT("Waypoint "))||Status==TEXT("Returning to route")||Status==TEXT("Rejoining route"));
         FaceHeading.Reset();MovementOwner = P.Id; MoveTarget = Dest; MoveExpires = Now + 1.5; return;
     }
     MovementOwner.Empty(); MoveExpires = 0;
@@ -2071,7 +2256,9 @@ void UACEPluginSubsystem::Execute(FACEClientPlugin& P, const TSharedPtr<FJsonObj
         if(FastCast&&P.Permissions.Contains(TEXT("navigation"))&&Dat->TryGetPluginSpellInfo(Spell,School,Power,Category,Flags,Duration)
             &&ACEPluginCastMotion::FastBuff(School,Power,Flags,Duration,Category))FastCastOwner=P.Id;
         ConfigureCastMotion(P,I,Spell,false);
-        C->GetSession()->SendCastSpell(Spell, Target); P.NextAction = Now + 3.5;
+        // PendingSpell owns the untagged UseDone. There is no additional cast
+        // cooldown: completion or rejection wakes the policy on the next frame.
+        C->GetSession()->SendCastSpell(Spell, Target); P.NextAction = Now;
     }
     else if (Action == TEXT("attack"))
     {
@@ -2082,6 +2269,12 @@ void UACEPluginSubsystem::Execute(FACEClientPlugin& P, const TSharedPtr<FJsonObj
         if (!Target) { P.Status = TEXT("No eligible monster"); return; }
         const int32 Mode = Guid(I,TEXT("mode"),2);
         if (Mode != 2 && Mode != 4) { ReportActivityFailure(P,I, TEXT("Attack mode must be melee (2) or missile (4)")); return; }
+        if (Mode == 4 && C->GetSession()->IsMissileMovementBlocked())
+        {
+            P.Status = TEXT("Waiting to stand still before shooting");
+            P.NextAction = Now;
+            return;
+        }
         const double RequestedDebuff=Number(I,TEXT("debuff_spell"));
         if(!FMath::IsFinite(RequestedDebuff)||RequestedDebuff<0||RequestedDebuff>MAX_int32||RequestedDebuff!=FMath::FloorToDouble(RequestedDebuff))
         {ReportActivityFailure(P,I,TEXT("Invalid debuff spell"));return;}
@@ -2090,8 +2283,8 @@ void UACEPluginSubsystem::Execute(FACEClientPlugin& P, const TSharedPtr<FJsonObj
         {
             FACEWorldObject Source;const int32 SourceId=Guid(I,TEXT("item"));
             const bool Equipped=C->GetWorldObject(SourceId,Source)&&(Source.WielderId==C->GetPlayerGuid()||(Source.CurrentWieldedLocation&&Source.ParentGuid==C->GetPlayerGuid()));
-            auto Spell=Equipped&&P.Id==TEXT("ucm")&&Mode==4?UCMGrenadeSpell(Source):nullptr;
-            if(!Spell&&Equipped&&P.Id==TEXT("ucm")&&!(Source.CurrentWieldedLocation&ACEEquipMask::Shield))
+            auto Spell=Equipped&&P.IsPolicy()&&Mode==4?UCMGrenadeSpell(Source):nullptr;
+            if(!Spell&&Equipped&&P.IsPolicy()&&!(Source.CurrentWieldedLocation&ACEEquipMask::Shield))
             {
                 const auto Snapshot=PluginItemSnapshot(Source)->AsObject();const TSharedPtr<FJsonObject>* Proc=nullptr;
                 bool Available=false,CanWield=false;
@@ -2113,10 +2306,12 @@ void UACEPluginSubsystem::Execute(FACEClientPlugin& P, const TSharedPtr<FJsonObj
         // Recovery/death events may wake Lua during an ongoing server repeat.
         // Re-evaluate policy immediately without restarting the same attack.
         if(PhysicalAttackOwner==P.Id&&PhysicalAttackTarget==Target&&PhysicalAttackMode==Mode
-            &&PhysicalAttackHeight==Height&&FMath::IsNearlyEqual(PhysicalAttackPower,Power,.001f)&&Now<PhysicalAttackNextSendAt)
+            &&PhysicalAttackHeight==Height&&FMath::IsNearlyEqual(PhysicalAttackPower,Power,.001f)
+            &&(C->GetSession()->IsServerAttackInProgress()
+                ||(!C->GetSession()->GetLastAttackError()&&C->IsCharacterOptionSet(0x00))))
         {P.NextAction=Now;return;}
         PhysicalAttackTarget=Target;PhysicalAttackOwner=P.Id;PhysicalAttackUntil=Now+30;
-        PhysicalAttackMode=Mode;PhysicalAttackHeight=Height;PhysicalAttackPower=Power;PhysicalAttackNextSendAt=Now+3.5;
+        PhysicalAttackMode=Mode;PhysicalAttackHeight=Height;PhysicalAttackPower=Power;
         if (Mode == 2) C->SendTargetedMeleeAttack(Target, Height, Power); else C->SendTargetedMissileAttack(Target, Height, Power);
         PC->ShowPluginAttack(Target, Height, Power);
         // Throttle duplicate network attacks above, not the entire policy.

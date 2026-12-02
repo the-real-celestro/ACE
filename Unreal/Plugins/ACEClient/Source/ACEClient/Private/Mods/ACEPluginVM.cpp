@@ -108,7 +108,10 @@ namespace
             lua_getfield(L,Spell,"id");const int Id=lua_gettop(L);luaL_checktype(L,Id,LUA_TNUMBER);
             lua_pushvalue(L,Id);lua_pushvalue(L,Spell);lua_rawset(L,ById);
             bool HasSupply=!ComponentsRequired||NotFalse(L,Spell,"components_known");
-            lua_getfield(L,Spell,"scarabs");
+            lua_getfield(L,Spell,"components");
+            // New snapshots include the full personalized/focused formula.
+            // Keep scarab-only snapshots compatible with older policy fixtures.
+            if(lua_isnil(L,-1)){lua_pop(L,1);lua_getfield(L,Spell,"scarabs");}
             if(ComponentsRequired&&HasSupply&&lua_istable(L,-1))
             {
                 lua_pushnil(L);
@@ -274,7 +277,7 @@ namespace
 
     // Only explicit extension fields accept structured output. No metatables,
     // functions, sparse/mixed arrays, cycles or unbounded native traversal.
-    TSharedPtr<FJsonValue> ReadOutput(lua_State* L,int Index,int Depth,int& Nodes,int& Bytes,FString& Error,bool ProfileData=false)
+    TSharedPtr<FJsonValue> ReadOutput(lua_State* L,int Index,int Depth,int& Nodes,int& Bytes,FString& Error,bool ProfileData=false,bool Opaque=false)
     {
         if(Depth>12||++Nodes>(ProfileData?32768:4096)){Error=TEXT("Structured output exceeds depth/node limit");return nullptr;}
         Index=lua_absindex(L,Index);
@@ -303,11 +306,11 @@ namespace
                 else if(!Length&&lua_type(L,-2)==LUA_TSTRING)
                 {size_t Len=0;const char* K=lua_tolstring(L,-2,&Len);Bytes+=int(Len);if(Len>128||Bytes>(ProfileData?262144:65536)){Error=TEXT("Structured key/text exceeds limit");return nullptr;}Key=UTF8_TO_TCHAR(K);}
                 else {Error=TEXT("Structured tables must be objects or dense arrays");return nullptr;}
-                auto Value=ReadOutput(L,-1,Depth+1,Nodes,Bytes,Error,ProfileData);if(!Value)return nullptr;
+                auto Value=ReadOutput(L,-1,Depth+1,Nodes,Bytes,Error,ProfileData,Opaque);if(!Value)return nullptr;
                 // Empty Lua arrays are ambiguous. Normalize documented collection keys.
                 static const TSet<FString> Collections={TEXT("children"),TEXT("options"),TEXT("route"),TEXT("loot_rules"),TEXT("monsters"),TEXT("states"),TEXT("buffs"),TEXT("weapons"),TEXT("weapon_items"),TEXT("consumables"),TEXT("vendor_rules"),TEXT("buff_commands"),TEXT("conditions"),TEXT("excluded_buffs"),TEXT("excluded_buff_spells"),TEXT("restock"),TEXT("profile_rules"),TEXT("chest_rules"),TEXT("mule1_rules"),TEXT("mule2_rules"),TEXT("assist_items"),TEXT("buff_items"),TEXT("item_buff_targets"),TEXT("recharge_handlers"),TEXT("pea_recipes"),TEXT("transitions"),TEXT("rules"),TEXT("requirements"),TEXT("extras")};
                 if(Value->Type==EJson::Object&&Value->AsObject()->Values.IsEmpty()
-                    &&Collections.Contains(Key))
+                    &&!Opaque&&Collections.Contains(Key))
                     Value=MakeShared<FJsonValueArray>(TArray<TSharedPtr<FJsonValue>>{});
                 if(ArrayIndex>=0)Array[ArrayIndex]=Value;else Object->SetField(Key,Value);
                 lua_pop(L,1);
@@ -376,8 +379,89 @@ bool FACEPluginVM::Load(const FString& Source, FString& Error, const FString& Po
     Function=int(lua_tointeger(State,-1));lua_pop(State,1);
     return true;
 }
+void FACEPluginVM::PushInventory(lua_State* L,const TArray<TSharedPtr<FJsonValue>>& Rows)
+{
+    lua_createtable(L,Rows.Num(),0);
+    const int NewTable=lua_gettop(L);
+    if(InventoryTable.Ref!=LUA_NOREF)
+    {
+        // Keep the old outer table intact for in-flight decisions. Carry forward
+        // only immutable rows that still occupy the same slot in the new snapshot.
+        lua_rawgeti(L,LUA_REGISTRYINDEX,InventoryTable.Ref);
+        for(int32 I=0;I<FMath::Min(Rows.Num(),InventoryRows.Num());++I)
+            if(Rows[I] && InventoryRows[I].Pin()==Rows[I])
+            {
+                lua_rawgeti(L,-1,I+1);
+                lua_rawseti(L,NewTable,I+1);
+            }
+        lua_pop(L,1);
+        luaL_unref(L,LUA_REGISTRYINDEX,InventoryTable.Ref);
+        InventoryTable.Ref=LUA_NOREF;
+    }
+    else InventoryRows.Reset();
+    InventoryRows.SetNum(Rows.Num());
+    for(int32 I=0;I<Rows.Num();++I)
+        if(InventoryRows[I].Pin()!=Rows[I])
+        {
+            PushJson(L,Rows[I].Get(),2);
+            lua_rawseti(L,NewTable,I+1);
+            InventoryRows[I]=Rows[I];
+        }
+}
+
+int FACEPluginVM::PushUCMArgument(lua_State* L)
+{
+    const auto* Object=static_cast<const FJsonObject*>(lua_touserdata(L,1));
+    auto* VM=static_cast<FACEPluginVM*>(lua_touserdata(L,2));
+    const bool Profile=lua_toboolean(L,3)!=0;
+    // Release obsolete references before marshalling replacements against the VM heap limit.
+    auto Invalidate=[&](FInputTable& Table,const TCHAR* Field)
+    {
+        const auto* Current=Object->Values.Find(Field);
+        if(Table.Ref!=LUA_NOREF && (!Current || !Current->IsValid() || Table.Source.Pin()!=*Current))
+        {
+            luaL_unref(L,LUA_REGISTRYINDEX,Table.Ref);
+            Table.Ref=LUA_NOREF;
+            Table.Source.Reset();
+        }
+    };
+    if(Profile)Invalidate(VM->LootRulesTable,TEXT("loot_rules"));
+    else
+    {
+        Invalidate(VM->SpellTable,TEXT("spells"));
+        if(!Object->HasTypedField<EJson::Array>(TEXT("inventory")))
+        {
+            Invalidate(VM->InventoryTable,TEXT("inventory"));
+            VM->InventoryRows.Reset();
+        }
+    }
+    lua_createtable(L,0,Object->Values.Num());
+    for(const auto& Field:Object->Values)
+    {
+        FInputTable* Table=nullptr;
+        if(Profile && Field.Key==TEXT("loot_rules"))Table=&VM->LootRulesTable;
+        else if(!Profile && Field.Key==TEXT("spells"))Table=&VM->SpellTable;
+        else if(!Profile && Field.Key==TEXT("inventory"))Table=&VM->InventoryTable;
+        if(Table && Table->Ref!=LUA_NOREF && Table->Source.Pin()==Field.Value)lua_rawgeti(L,LUA_REGISTRYINDEX,Table->Ref);
+        else
+        {
+            if(Table==&VM->InventoryTable && Field.Value && Field.Value->Type==EJson::Array)
+                VM->PushInventory(L,Field.Value->AsArray());
+            else PushJson(L,Field.Value.Get(),1);
+            if(Table && Field.Value && Field.Value->Type==EJson::Array)
+            {
+                lua_pushvalue(L,-1);
+                Table->Ref=luaL_ref(L,LUA_REGISTRYINDEX);
+                Table->Source=Field.Value;
+            }
+        }
+        lua_setfield(L,-2,TCHAR_TO_UTF8(*Field.Key));
+    }
+    return 1;
+}
+
 bool FACEPluginVM::Step(const TSharedPtr<FJsonObject>& Snapshot, const TSharedPtr<FJsonObject>& Profile,
-    TSharedPtr<FJsonObject>& Intent, FString& Error)
+    TSharedPtr<FJsonObject>& Intent, FString& Error, bool bBundledUCMInputs)
 {
     ACE_PROFILE_SCOPE(PluginLua);
     TRACE_CPUPROFILER_EVENT_SCOPE(ACEPluginLuaStep);
@@ -388,11 +472,15 @@ bool FACEPluginVM::Step(const TSharedPtr<FJsonObject>& Snapshot, const TSharedPt
     lua_rawgeti(State, LUA_REGISTRYINDEX, Function);
     {
         TRACE_CPUPROFILER_EVENT_SCOPE(ACEPluginLuaInputs);
-        for (const auto* Object : {Snapshot.Get(), Profile.Get()})
+        for(bool IsProfile:{false,true})
         {
-            lua_pushcfunction(State, PushArgument); lua_pushlightuserdata(State, const_cast<FJsonObject*>(Object));
-            const int Result=lua_pcall(State,1,1,0);
-            if(Result!=LUA_OK){Error=RuntimeError(Object==Snapshot.Get()?TEXT("snapshot input"):TEXT("profile input"),Result,Snapshot.Get(),Profile.Get());return false;}
+            auto* Object=IsProfile?Profile.Get():Snapshot.Get();
+            const bool Reuse=bBundledUCMInputs && Object;
+            lua_pushcfunction(State,Reuse?PushUCMArgument:PushArgument);
+            lua_pushlightuserdata(State,Object);
+            if(Reuse){lua_pushlightuserdata(State,this);lua_pushboolean(State,IsProfile);}
+            const int Result=lua_pcall(State,Reuse?3:1,1,0);
+            if(Result!=LUA_OK){Error=RuntimeError(IsProfile?TEXT("profile input"):TEXT("snapshot input"),Result,Snapshot.Get(),Profile.Get());return false;}
         }
     }
     {
@@ -424,9 +512,19 @@ bool FACEPluginVM::Step(const TSharedPtr<FJsonObject>& Snapshot, const TSharedPt
             Intent->SetNumberField(Key, Value);
         }
         else if (lua_isboolean(State, -1)) Intent->SetBoolField(Key, lua_toboolean(State, -1) != 0);
-        else if((Key==TEXT("detected_objects")||Key==TEXT("presentation")||Key==TEXT("state")||Key==TEXT("ui")||Key==TEXT("chat_filters")||Key==TEXT("chat_subscriptions")||Key==TEXT("markers")||Key==TEXT("world_plates")||Key==TEXT("terrain_overlay")||Key==TEXT("messages")||Key==TEXT("requests")||Key==TEXT("profile_patch"))&&lua_istable(State,-1))
+        else if(Key==TEXT("services_profile")&&lua_istable(State,-1))
         {
-            int Nodes=0,OutputBytes=0;auto Value=ReadOutput(State,-1,0,Nodes,OutputBytes,Error,Key==TEXT("detected_objects")||Key==TEXT("profile_patch")||Key==TEXT("requests"));
+            // The native UCM executor uses the effective settings after meta
+            // overrides. Apply the same bounded decoder used for profile data.
+            int Nodes=0,OutputBytes=0;
+            auto Value=ReadOutput(State,-1,0,Nodes,OutputBytes,Error,true);
+            if(!Value)return false;
+            if(Value->Type!=EJson::Object){Error=TEXT("Invalid services profile");return false;}
+            Intent->SetField(Key,Value);
+        }
+        else if((Key==TEXT("detected_objects")||Key==TEXT("presentation")||Key==TEXT("state")||Key==TEXT("ui")||Key==TEXT("chat_filters")||Key==TEXT("chat_subscriptions")||Key==TEXT("markers")||Key==TEXT("world_plates")||Key==TEXT("terrain_overlay")||Key==TEXT("messages")||Key==TEXT("client_channels")||Key==TEXT("client_messages")||Key==TEXT("requests")||Key==TEXT("profile_patch"))&&lua_istable(State,-1))
+        {
+            int Nodes=0,OutputBytes=0;auto Value=ReadOutput(State,-1,0,Nodes,OutputBytes,Error,Key==TEXT("detected_objects")||Key==TEXT("profile_patch")||Key==TEXT("requests"),Key==TEXT("client_messages"));
             if(!Value){lua_settop(State,0);return false;}
             // Lua's empty table has no array/object distinction.
             if(Key!=TEXT("terrain_overlay")&&Key!=TEXT("presentation")&&Key!=TEXT("state")&&Key!=TEXT("profile_patch")&&Value->Type==EJson::Object&&Value->AsObject()->Values.IsEmpty())Value=MakeShared<FJsonValueArray>(TArray<TSharedPtr<FJsonValue>>{});
@@ -449,6 +547,12 @@ bool FACEPluginVM::Step(const TSharedPtr<FJsonObject>& Snapshot, const TSharedPt
                 }
                 lua_getfield(State,-1,"kind");size_t Len=0;const char* Kind=lua_tolstring(State,-1,&Len);
                 if(Kind&&Len<=32)Point->SetStringField(TEXT("kind"),UTF8_TO_TCHAR(Kind));lua_pop(State,1);
+                for(const char* Field:{"legacy","walk_first"})
+                {
+                    lua_getfield(State,-1,Field);
+                    if(lua_isboolean(State,-1))Point->SetBoolField(UTF8_TO_TCHAR(Field),lua_toboolean(State,-1)!=0);
+                    lua_pop(State,1);
+                }
                 Route.Add(MakeShared<FJsonValueObject>(Point));lua_pop(State,1);
             }
             Intent->SetArrayField(Key,Route);

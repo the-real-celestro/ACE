@@ -1,14 +1,8 @@
 # Item Tools
 
-Item Tools is AC:Unreal's native, portable replacement for the documented
-[Virindi Item Tool](http://virindi.net/wiki/index.php/Virindi_Item_Tool) activities.
-It uses the client plugin bar, modern resizable controls and the normal server
-protocol. It does not load Decal or VVS assemblies.
-
-Open **Plugins**, enable **Item Tools**, then click **ITEM** on the plugin bar.
-`/acueitems` also opens its window. Closing the window leaves an active job running;
-use **Stop** or `/acueitems stop` to end it. Movement and window placement use the
-normal plugin desktop controls.
+Open **ITEM** on the plugin bar or type `/acueitems` to use the
+[Virindi Item Tool](http://virindi.net/wiki/index.php/Virindi_Item_Tool) workflows.
+Jobs continue when the window closes. Choose **Stop** or type `/acueitems stop` to end one.
 
 ## Give
 
@@ -45,6 +39,11 @@ the split must be confirmed before its new object can be sold. Free a pack slot
 if the server cannot split a funding stack. Custom currencies use the vendor's
 advertised currency count and do not redeem pyreal notes automatically.
 
+**Convert Peas to MMDs** sells eligible peas across your packs at a pyreal
+vendor that stocks Trade Note (250,000). It buys notes with the sale proceeds
+at the vendor's asking price and leaves any change in pyreals. Retained peas
+and items offered in trade stay in your inventory.
+
 ## Profiles (GiveVT)
 
 Choose a `.utl` file from the shared profile folder, or copy UCM's active loot
@@ -52,8 +51,8 @@ rules. Set a recipient, then start. The first matching rule wins, using the same
 appraisal and rule evaluator as UCM. As in GiveVT, only unlimited **Keep** items
 are given. **Keep #**, Ignore, Sell, Salvage and Read items remain in your packs.
 
-The selected file and rule count remain visible. Files are read without changing
-the originals; **Refresh profiles** refreshes the file listing. Re-select a file
+The selected file and rule count remain visible. Opening the profile picker
+lists the files currently in the folder. Re-select a file
 to apply edits made on disk. Use the separate Loot Profile Editor to edit rules,
 then copy the updated UCM rules or select the saved `.utl` again. Unsupported
 rules prevent applying a file and report their conversion errors.
@@ -75,7 +74,8 @@ explanation; remaining items stay where the server last confirmed them.
 ## Restock
 
 Add selected inventory items or vendor stock and set **Keep this many** for each
-supply. The tool counts all owned packs and buys only the shortage. Lists are
+supply. The tool counts all owned packs and buys the shortage in batches.
+It checks space for the goods, split funding stacks and pyreal payouts before each exchange. Lists are
 saved separately by character GUID and server name. **Restock automatically**
 starts when a newly opened vendor stocks something in the list; enable this only
 when automatic purchases are wanted. Missing stock is reported after available
@@ -84,6 +84,13 @@ supplies have been processed.
 Manual command: `/acueitems restock`. The original `/it recomp` spelling is also
 accepted. Other commands are `/acueitems give`, `/acueitems shop`, `/acueitems profile`,
 `/acueitems chest`, and `/acueitems stop`.
+
+## Merge
+
+**Merge similar items** fills matching partial stacks across your carried bags.
+Item Tools starts the next merge as soon as the server confirms both stack
+updates. **Pause between merges** is independent of the Give tab's transfer
+pause and defaults to 0 milliseconds.
 
 ## Coordination and validation
 

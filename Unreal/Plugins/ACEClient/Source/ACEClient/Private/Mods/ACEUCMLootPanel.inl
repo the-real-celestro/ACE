@@ -152,6 +152,14 @@ void LootPanel()
     if(ShowLootOptions){LootSettings();return;}
     if(!EditorOnly&&!ShowAdvancedLoot){SimpleLootGoals();return;}
     if(!EditorOnly)Add(LootTool(TEXT("Back to goals"),[this]{if(CanLeaveLootRule()){LootDraft.Reset();ConditionDraft.Reset();ShowAdvancedLoot=false;Rebuild();}}));
+    const auto NewRule=LootTool(TEXT("New"),[this](){NewLootRule();});
+    if(Rules.IsEmpty()&&!LootDraft)
+    {
+        Add(Text(TEXT("This profile has no loot rules."),15,Muted));
+        Add(NewRule);
+        return;
+    }
+    Add(Text(TEXT("Rules run in order. The first match wins."),14,Muted));
 
     const auto Outer=Body,OuterSection=SectionBody;SectionBody.Reset();
     auto RuleList=SNew(SVerticalBox).Tag(TEXT("LootRuleList"));Body=RuleList;
@@ -179,7 +187,7 @@ void LootPanel()
                 Str(R,TEXT("action"),TEXT("keep"))+(Bool(R,TEXT("enabled"),true)?TEXT(""):TEXT(" / disabled")),
                 TAttribute<bool>::CreateLambda([this,I]{return LootEditIndex==I;}),[this,I](){SelectLootRule(I);})];
         }
-        if(Visible.IsEmpty())Rows->AddSlot().AutoHeight()[Text(Rules.IsEmpty()?TEXT("Start with New to create your first rule."):TEXT("No matching rules."),14,Muted)];
+        if(Visible.IsEmpty())Rows->AddSlot().AutoHeight()[Text(Rules.IsEmpty()?TEXT("No saved rules yet."):TEXT("No matching rules."),14,Muted)];
         LootRuleScroll=SNew(SScrollBox)+SScrollBox::Slot()[Rows];LootRuleScroll->SetScrollOffset(Offset);
         LootRowsSignature=Signature;LootRowsPage=LootPage;LootRowsSearch=LootSearch;
     }
@@ -193,7 +201,7 @@ void LootPanel()
     if(Visible.Num()>50)Add(Paging);
     else Add(Text(FString::Printf(TEXT("%d rules"),Visible.Num()),12,Muted));
     auto Tools=SNew(SWrapBox).UseAllottedSize(true).InnerSlotPadding(FVector2D(3,4));
-    Tools->AddSlot()[LootTool(TEXT("New"),[this](){NewLootRule();})];
+    Tools->AddSlot()[NewRule];
     Tools->AddSlot()[SNew(SBox).IsEnabled(Rules.IsValidIndex(LootEditIndex))[LootTool(TEXT("Clone"),[this](){SelectLootRule(LootEditIndex,true);})]];
     Tools->AddSlot()[SNew(SBox).IsEnabled(Rules.IsValidIndex(LootEditIndex))[LootTool(TEXT("Delete"),[this](){if(!CanLeaveLootRule())return;auto R=CurrentLootRules();if(R.IsValidIndex(LootEditIndex)){R.RemoveAt(LootEditIndex);WriteLootRules(R);}})]];
     for(int Direction:{-1,1})Tools->AddSlot()[SNew(SBox).IsEnabled(Rules.IsValidIndex(LootEditIndex)&&Rules.IsValidIndex(LootEditIndex+Direction))
@@ -383,7 +391,7 @@ void MatchSelectedLootItem()
 void LootNotificationSettings()
 {
     Add(Toggle(TEXT("loot_notify_pickup"),TEXT("Announce looted rule matches"),TEXT("Print the item, amount and matching rule in local chat after UCM confirms the pickup."),true));
-    Add(Toggle(TEXT("loot_notify_match"),TEXT("Announce item ID matches"),TEXT("Print matching loot rules when an item is selected or successfully assessed, even while UCM is stopped. Automatic inventory and salvage scans stay silent. Turn off to silence these messages without changing looting or pickup announcements."),true));
+    Add(Toggle(TEXT("loot_notify_match"),TEXT("Announce item ID matches"),TEXT("Show the matching rule when you select or assess an item, even with UCM stopped. Background scans stay silent."),true));
 }
 void LootSettings()
 {
@@ -392,10 +400,8 @@ void LootSettings()
     if(!Original.IsEmpty())Add(Button(TEXT("View / edit original Classic UTL copy"),[this,Original](){PreviewLegacy(Original);if(LegacyDocument){LegacyName=TEXT("Loot_edited");LegacyRule.Reset();Page=TEXT("Legacy loot");Rebuild();}}));
     Slider(TEXT("loot_range"),TEXT("Corpse search range"),1,60,15,Accent,TEXT(" m"));
     Add(Toggle(TEXT("salvage_inventory"),TEXT("Apply salvage rules to existing inventory"),TEXT("While UCM runs, destroys matching items in all packs using the active loot profile and an Ust. First matching rule wins. Skips equipped, retained, traded, tinkered and inscribed items; Keep/Skip rules protect items. Off by default.")));
-    Add(Toggle(TEXT("autostack"),TEXT("Auto-combine stackable items"),TEXT("Merges matching partial stacks across all your packs, including components, ammunition, pyreals and other stackable items. Skips equipped, retained and traded items. Runs while UCM is idle; salvage bags use the separate option below.")));
-    Add(Text(TEXT("Components, ammunition, pyreals and other matching stacks. Works across all packs; no Ust needed."),15,Muted));
+    Add(Toggle(TEXT("autostack"),TEXT("Auto-combine stackable items"),TEXT("While idle, merge partial stacks across all packs. Equipped, retained and traded items are skipped. Salvage bags have their own setting.")));
     Add(Toggle(TEXT("salvage_combine"),TEXT("Combine partial salvage bags"),TEXT("Uses imported workmanship groups and value thresholds; consumes matching bags with an Ust.")));
-    Add(Button(TEXT("Edit salvage combining groups"),[this](){EditingSalvage=true;SalvageMaterial=0;SalvageDraft.Reset();Rebuild();}));
     Add(Toggle(TEXT("loot_only_rare"),TEXT("Only rare corpses"),TEXT("Appraises corpses and checks the server's rare-generation description.")));
     Add(Toggle(TEXT("loot_fellow_corpses"),TEXT("Loot fellowship corpses"),TEXT("Honors the killer's share-loot setting and waits for reserved corpses.")));
     Add(Toggle(TEXT("loot_all_corpses"),TEXT("Loot other corpses"),TEXT("Waits 100 seconds after seeing a corpse. Another player's rare corpse remains excluded.")));
@@ -409,16 +415,12 @@ void LootProfileFiles()
     Add(SNew(SACEPluginEditableTextBox).Style(&LootEditStyle).Font(FACEPluginStyle::NativeFont("Regular",16)).HintText(FText::FromString(TEXT("Profile name, e.g. Copper_W7")))
         .Text(FText::FromString(LootProfileName)).OnTextChanged_Lambda([this](const FText& V){LootProfileName=V.ToString();}));
     Add(Button(TEXT("Save loot profile"),[this](){if(Host->SaveLootProfile(LootProfileName))Rebuild();}));
-    TArray<FString> Files=Host->UCMSectionProfiles(TEXT("Loot"));
-    TArray<FString> Legacy;IFileManager::Get().FindFiles(Legacy,*(Host->UserDirectory()/TEXT("LootProfiles/*.json")),true,false);
-    for(const auto& File:Legacy)Files.AddUnique(FPaths::GetBaseFilename(File));Files.Sort();
-    for(const auto& File:Files){const FString Name=FPaths::GetBaseFilename(File);Add(Button(TEXT("Load ")+Name,[this,Name](){if(!CanLeaveLootRule())return;if(Host->LoadLootProfile(Name)){LootDraft.Reset();ConditionDraft.Reset();LootProfileName=Name;Rebuild();}}));}
 }
 
 void LootConditions()
 {
     const auto& Calculated=ACEUCMLootPresentation::Calculated();
-    Heading(TEXT("Requirements"),TEXT("Choose how to combine requirements. Basic item filters above always apply."));
+    Heading(TEXT("Requirements"),TEXT("Basic item filters always apply."));
     LootChoice(TEXT("conditions_mode"),TEXT("Combine requirements"),{{TEXT("all"),TEXT("AND - all requirements")},{TEXT("any"),TEXT("OR - any requirement")}});
     const TArray<TSharedPtr<FJsonValue>>* Stored=nullptr;TArray<TSharedPtr<FJsonValue>> Conditions;
     if(LootDraft->TryGetArrayField(TEXT("conditions"),Stored))Conditions=*Stored;

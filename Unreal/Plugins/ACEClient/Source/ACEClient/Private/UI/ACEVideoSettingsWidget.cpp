@@ -1,4 +1,7 @@
 #include "UI/ACEVideoSettingsWidget.h"
+#include "Sky/ACELegionsSky.h"
+#include "Async/Async.h"
+#include "Components/Button.h"
 #include "ACEHoverTooltipWidget.h"
 #include "ACECameraSettings.h"
 #include "ACEScreenshotSettings.h"
@@ -27,6 +30,27 @@
 #include "GameFramework/GameUserSettings.h"
 #include "Styling/CoreStyle.h"
 #include "Misc/ConfigCacheIni.h"
+#include "Personal/PersonalOptionCheckBox.h"
+#include "Personal/PersonalFarTerrain.h"
+#include "Personal/PersonalSkyHorizon.h"
+#include "Personal/PersonalSliderLabel.h" // personal: far-scenery
+#include "Brushes/SlateRoundedBoxBrush.h"
+#include "Framework/Application/SlateApplication.h"
+#if PLATFORM_WINDOWS
+#include "Windows/WindowsHWrapper.h"
+#include <shobjidl.h>
+#elif PLATFORM_LINUX
+#include <SDL3/SDL.h>
+#endif
+
+namespace
+{
+bool SavedFarTerrainCheck(const FString& Key)
+{
+ // Legacy profiles used a zero radius to disable terrain.
+ return Key == PersonalFarTerrain::OptionKey ? PersonalFarTerrain::IsOn() : ACERuntimeOptions::Get(*Key) > .5f;
+}
+}
 
 TSharedRef<SWidget> UACEVideoSettingsWidget::RebuildWidget()
 {
@@ -110,9 +134,14 @@ TSharedRef<SWidget> UACEVideoSettingsWidget::RebuildWidget()
  };
  Section(TEXT("Sound Options"));
  for (const TCHAR* Key:{TEXT("MasterVolume"),TEXT("EffectsVolume"),TEXT("AmbientVolume")}) AddValue(Key);
- ActiveSoundOnly=WidgetTree->ConstructWidget<UCheckBox>(); ActiveSoundOnly->SetWidgetStyle(RoundToggle); ActiveSoundOnly->SetContent(Label(TEXT("Play Sounds Only When Active"))); Box->AddChild(Fixed(ActiveSoundOnly,272,20));
+ BackgroundAudio=WidgetTree->ConstructWidget<UCheckBox>(UCheckBox::StaticClass(),TEXT("BackgroundAudio"));
+ BackgroundAudio->SetWidgetStyle(RoundToggle); BackgroundAudio->SetContent(Label(TEXT("Play Audio in Background")));
+ BackgroundAudio->SetToolTipText(FText::FromString(TEXT("Keep game sounds audible while using another application.")));
+ Box->AddChild(Fixed(BackgroundAudio,272,20));
  Section(TEXT("Camera Options"));
- for (const TCHAR* Key:{TEXT("CameraStiffness"),TEXT("CameraAdjustment"),TEXT("FieldOfViewDegrees")}) AddValue(Key);
+ for (const TCHAR* Key:{TEXT("CameraStiffness"),TEXT("CameraAdjustment"),TEXT("PersonalCameraHeight"),TEXT("FieldOfViewDegrees")}) AddValue(Key); // personal: camera
+ Box->AddChild(Fixed(UPersonalOptionCheckBox::Make(WidgetTree,RoundToggle,Label(TEXT("Save Camera Position")),TEXT("PersonalCameraSave"),TEXT("Keep the camera distance and pitch between sessions. Changes apply and save immediately.")),272,20)); // personal: camera
+ Box->AddChild(Fixed(UPersonalOptionCheckBox::Make(WidgetTree,RoundToggle,Label(TEXT("Free Camera Restriction")),TEXT("PersonalCameraFree"),TEXT("Zoom out to the same distance at every camera angle. Off keeps the limit that depends on the camera angle. Changes apply and save immediately.")),272,20)); // personal: camera
  CameraAlignToSlope=WidgetTree->ConstructWidget<UCheckBox>(UCheckBox::StaticClass(),TEXT("CameraAlignToSlope"));
  CameraAlignToSlope->SetWidgetStyle(RoundToggle); CameraAlignToSlope->SetContent(Label(TEXT("Align camera to slope"))); Box->AddChild(Fixed(CameraAlignToSlope,272,20));
  Section(TEXT("Graphics Options"));
@@ -133,8 +162,86 @@ TSharedRef<SWidget> UACEVideoSettingsWidget::RebuildWidget()
  ObjectGlow->SetWidgetStyle(RoundToggle); ObjectGlow->SetContent(Label(TEXT("Custom object highlighting"))); Box->AddChild(Fixed(ObjectGlow,272,20));
  ObjectGlow->OnCheckStateChanged.AddDynamic(this,&UACEVideoSettingsWidget::ChangeObjectGlow);
  UACEHoverTooltipWidget::SetWidgetTooltip(ObjectGlow,FText::FromString(TEXT("Glow on selected and hovered objects, including your own character. Turn off to remove the custom glow in desktop and VR. Selection and interaction still work. Changes apply and save immediately.")));
+ UniformDungeonLighting=WidgetTree->ConstructWidget<UCheckBox>(UCheckBox::StaticClass(),TEXT("UniformDungeonLighting"));
+ UniformDungeonLighting->SetWidgetStyle(RoundToggle); UniformDungeonLighting->SetContent(Label(TEXT("Uniform dungeon lighting"))); Box->AddChild(Fixed(UniformDungeonLighting,272,20));
+ UniformDungeonLighting->OnCheckStateChanged.AddDynamic(this,&UACEVideoSettingsWidget::ChangeUniformDungeonLighting);
+ UACEHoverTooltipWidget::SetWidgetTooltip(UniformDungeonLighting,FText::FromString(TEXT("Light enclosed dungeon rooms, objects, and characters evenly. Turn off for torchlight and shadows. Changes apply and save immediately.")));
+ LegionsDirectory=WidgetTree->ConstructWidget<UEditableTextBox>(UEditableTextBox::StaticClass(),TEXT("LegionsDatPath"));
+ const FLinearColor Bronze(.37f,.23f,.085f), Gold(.78f,.53f,.16f);
+ const FSlateRoundedBoxBrush Field(FLinearColor(.018f,.014f,.01f),1.f,Bronze,1.f);
+ const FSlateRoundedBoxBrush Focus(FLinearColor(.035f,.026f,.015f),1.f,Gold,1.f);
+ auto PathStyle=LegionsDirectory->GetWidgetStyle();
+ PathStyle.SetTextStyle(FTextBlockStyle(PathStyle.TextStyle).SetFont(FCoreStyle::GetDefaultFontStyle(TEXT("Regular"),9)))
+  .SetBackgroundImageNormal(Field).SetBackgroundImageHovered(Focus).SetBackgroundImageFocused(Focus)
+  .SetForegroundColor(FLinearColor::White).SetFocusedForegroundColor(FLinearColor::White).SetPadding(FMargin(5,2));
+ LegionsDirectory->SetWidgetStyle(PathStyle);
+ LegionsDirectory->SetHintText(FText::FromString(TEXT("Legions folder or portal.dat")));
+ auto* ImportRow=WidgetTree->ConstructWidget<UHorizontalBox>();
+ auto* PathSlot=ImportRow->AddChildToHorizontalBox(LegionsDirectory);
+ PathSlot->SetSize(FSlateChildSize(ESlateSizeRule::Fill));
+ auto AddImportButton=[&](const TCHAR* Caption,const TCHAR* Name,float Width)
+ {
+  auto* Button=WidgetTree->ConstructWidget<UButton>(UButton::StaticClass(),Name);
+  FButtonStyle Style;
+  Style.SetNormal(FSlateRoundedBoxBrush(FLinearColor(.12f,.018f,.009f),1.f,Bronze,1.f))
+   .SetHovered(FSlateRoundedBoxBrush(FLinearColor(.21f,.032f,.014f),1.f,Gold,1.f))
+   .SetPressed(Field).SetNormalPadding(FMargin(1)).SetPressedPadding(FMargin(1));
+  Button->SetStyle(Style); Button->SetContent(Label(Caption));
+  ImportRow->AddChildToHorizontalBox(Fixed(Button,Width,22))->SetPadding(FMargin(3,0,0,0));
+  return Button;
+ };
+#if PLATFORM_WINDOWS || PLATFORM_LINUX
+ LegionsBrowse=AddImportButton(TEXT("Browse…"),TEXT("BrowseLegionsDat"),54);
+ LegionsBrowse->OnClicked.AddDynamic(this,&UACEVideoSettingsWidget::BrowseLegionsDat);
+#endif
+ LegionsImport=AddImportButton(TEXT("Import"),TEXT("ImportLegionsDat"),47);
+ LegionsImport->OnClicked.AddDynamic(this,&UACEVideoSettingsWidget::ImportLegionsSky);
+ Box->AddChild(Fixed(ImportRow,272,22));
+ LegionsStatus=Label(TEXT("")); LegionsStatus->SetAutoWrapText(true); Box->AddChild(LegionsStatus);
+ LegionsSky=WidgetTree->ConstructWidget<UCheckBox>(UCheckBox::StaticClass(),TEXT("LegionsSky"));
+ LegionsSky->SetWidgetStyle(RoundToggle);
+ LegionsSky->SetContent(Label(TEXT("Use imported AC2 sky")));
+ UACEHoverTooltipWidget::SetWidgetTooltip(LegionsSky,FText::FromString(TEXT("Show the Legions sky outdoors with AC1 weather and sun and moon positions for your server’s time of day.")));
+ Box->AddChild(Fixed(LegionsSky,272,20));
+ LegionsSky->OnCheckStateChanged.AddDynamic(this,&UACEVideoSettingsWidget::ChangeLegionsSky);
+ auto ArtworkToggle=[&](const TCHAR* Key,const TCHAR* Caption,const TCHAR* Hint)
+ {
+  auto* Toggle=WidgetTree->ConstructWidget<UCheckBox>(UCheckBox::StaticClass(),FName(Key));
+  Toggle->SetWidgetStyle(RoundToggle);
+  Toggle->SetContent(Label(Caption));
+  UACEHoverTooltipWidget::SetWidgetTooltip(Toggle,FText::FromString(Hint));
+  Box->AddChild(Fixed(Toggle,272,20));
+  Toggle->OnCheckStateChanged.AddDynamic(this,&UACEVideoSettingsWidget::ChangeLegionsEnvironment);
+  LegionsEnvironmentChecks.Add(Key,Toggle);
+ };
+ ArtworkToggle(TEXT("LegionsGround"),TEXT("AC2 ground textures"),TEXT("Use matching AC2 ground and road textures. Other surfaces keep their AC1 artwork."));
+ ArtworkToggle(TEXT("LegionsGrass"),TEXT("AC2 grass textures"),TEXT("Use Legions grass on grassy terrain."));
+ ArtworkToggle(TEXT("LegionsGroundCover"),TEXT("AC2 interactive grass"),TEXT("Draw grass tufts outdoors that bend as you walk through them."));
+ ArtworkToggle(TEXT("LegionsBoulders"),TEXT("AC2 boulder textures"),TEXT("Use Legions stone textures on matching outdoor boulders."));
+ ArtworkToggle(TEXT("LegionsTrees"),TEXT("AC2 tree models"),TEXT("Replace supported outdoor tree models and their bark and leaves."));
  ShowFrameRate=WidgetTree->ConstructWidget<UCheckBox>(UCheckBox::StaticClass(),TEXT("ShowFrameRate"));
  ShowFrameRate->SetWidgetStyle(RoundToggle);ShowFrameRate->SetContent(Label(TEXT("Show FPS overlay")));Box->AddChild(Fixed(ShowFrameRate,272,20));
+ auto AddFarTerrainCheck = [&](const TCHAR* Key, const TCHAR* Caption, const TCHAR* Tooltip)
+ {
+  auto* Check = WidgetTree->ConstructWidget<UCheckBox>(UCheckBox::StaticClass(), Key);
+  Check->SetWidgetStyle(RoundToggle);
+  Check->SetContent(Label(Caption));
+  UACEHoverTooltipWidget::SetWidgetTooltip(Check, FText::FromString(Tooltip));
+  Box->AddChild(Fixed(Check,272,20));
+  FarTerrainChecks.Add(Key,Check);
+ };
+ AddFarTerrainCheck(TEXT("PersonalFarTerrain"), TEXT("Far Terrain"), TEXT("Draw low-detail terrain past the loaded landblocks, out to Far Terrain Radius. Use Apply to update the terrain and its dependent options."));
+ AddValue(TEXT("PersonalFarTerrainRadius")); ValueSliders[TEXT("PersonalFarTerrainRadius")]->SetStepSize(1.f); // personal: far-terrain
+ Box->AddChild(Fixed(UPersonalSliderLabel::Make(WidgetTree,ValueSliders[TEXT("PersonalFarTerrainRadius")],Label(TEXT(""),7),TEXT("landblocks")),250,14)); // personal: far-terrain
+ AddFarTerrainCheck(TEXT("PersonalFarScenery"), TEXT("Far Terrain Objects"), TEXT("Draw trees, rocks, buildings and other objects past the landblocks where they are drawn today, out to Far Terrain Objects Radius. Needs Far Terrain."));
+ AddValue(TEXT("PersonalFarSceneryRadius")); ValueSliders[TEXT("PersonalFarSceneryRadius")]->SetStepSize(1.f); // personal: far-scenery
+ Box->AddChild(Fixed(UPersonalSliderLabel::Make(WidgetTree,ValueSliders[TEXT("PersonalFarSceneryRadius")],Label(TEXT(""),7),TEXT("landblocks")),250,14)); // personal: far-scenery
+ AddValue(TEXT("PersonalMaxFogDistance")); ValueSliders[TEXT("PersonalMaxFogDistance")]->SetStepSize(1.f); // personal: fog-distance
+ Box->AddChild(Fixed(UPersonalSliderLabel::Make(WidgetTree,ValueSliders[TEXT("PersonalMaxFogDistance")],Label(TEXT(""),7),TEXT("landblocks")),250,14)); // personal: fog-distance
+ AddFarTerrainCheck(TEXT("PersonalFarSceneryFog"), TEXT("Hide Far Terrain with Fog"), TEXT("Draw no far terrain objects past the fog end. Off keeps them as a skyline in fog and at night."));
+ AddFarTerrainCheck(TEXT("PersonalFarWindows"), TEXT("Far Terrain Rooms"), TEXT("Show the rooms behind the windows and other openings of far buildings, with their lights at night, and close far doors with dark panels. Needs Far Terrain Objects."));
+ AddFarTerrainCheck(TEXT("PersonalFarTerrainTextures"), TEXT("Far Terrain Textures"), TEXT("Draw the far terrain within about 2.7 km with the terrain textures. Off leaves it at flat colors. Needs Far Terrain."));
+ AddFarTerrainCheck(TEXT("PersonalSkyHorizon"), TEXT("Far Terrain Horizon"), TEXT("Continue the night sky below eye level, down to the far terrain. Removes the bright strip at the horizon from sunset to dawn. Needs Far Terrain."));
  Resolution=Combo(TEXT("Resolution")); Resolution->Rename(TEXT("DisplayResolution"));
  Resolution->OnOpening.AddDynamic(this,&UACEVideoSettingsWidget::RefreshResolutions);
  UACEHoverTooltipWidget::SetWidgetTooltip(Resolution,FText::FromString(TEXT("Resolution for fullscreen and windowed modes. Borderless fills the desktop at its native resolution.")));
@@ -174,14 +281,14 @@ TSharedRef<SWidget> UACEVideoSettingsWidget::RebuildWidget()
   {
    C->Rename(TEXT("ShadowQuality"));
    for(const TCHAR* V:{TEXT("Off"),TEXT("Low"),TEXT("Medium"),TEXT("High"),TEXT("Cinematic")}) C->AddOption(V);
-   UACEHoverTooltipWidget::SetWidgetTooltip(C,FText::FromString(TEXT("Off removes dynamic shadows. Low and Medium reduce shadow distance and detail. Turn off for the lowest GPU cost.")));
+   UACEHoverTooltipWidget::SetWidgetTooltip(C,FText::FromString(TEXT("Off removes dynamic shadows. With Full desktop lighting, Low and Medium cast shadows from two nearby dungeon fixtures. High and Cinematic allow every visible fixture to cast shadows.")));
   }
   else for(const TCHAR* V:{TEXT("Low"),TEXT("Medium"),TEXT("High"),TEXT("Epic"),TEXT("Cinematic")}) C->AddOption(V);
   QualityLevels.Add(C);
  }
  DynamicLighting=Combo(TEXT("Dynamic lights")); DynamicLighting->Rename(TEXT("DynamicLightingQuality"));
  for(const TCHAR* V:{TEXT("Off"),TEXT("Low"),TEXT("Full")}) DynamicLighting->AddOption(V);
- UACEHoverTooltipWidget::SetWidgetTooltip(DynamicLighting,FText::FromString(TEXT("Off removes light cast by spells, weapons and doorways. Low keeps up to two nearby effect lights. Particles, sunlight and ambient room illumination remain visible. Saved with Apply.")));
+ UACEHoverTooltipWidget::SetWidgetTooltip(DynamicLighting,FText::FromString(TEXT("Full lights every visible dungeon fixture on desktop. Low shares two nearby lights between fixtures and effects. Off disables local lighting. Saved with Apply.")));
  Box->AddChild(Fixed(Label(TEXT("Older hardware: turn shadows and dynamic lights off."),7),272,18));
  AddValue(TEXT("EffectLightLimit"));
  auto* LightLimit=ValueSliders[TEXT("EffectLightLimit")].Get();
@@ -192,6 +299,12 @@ TSharedRef<SWidget> UACEVideoSettingsWidget::RebuildWidget()
  UACEHoverTooltipWidget::SetWidgetTooltip(LightLimit,FText::FromString(TEXT("Maximum simultaneous desktop weapon, portal and spell lights. More lights reduce switching in crowds but cost more GPU time. Default: 8. Dynamic lights Off disables them; Low caps this at 2. Saved with Apply.")));
  Filtering=Combo(TEXT("Texture Filtering")); for (const TCHAR* V:{TEXT("1x"),TEXT("2x"),TEXT("4x"),TEXT("8x"),TEXT("16x")}) Filtering->AddOption(V);
  Section(TEXT("Input Options"));
+ ClassicMovement=WidgetTree->ConstructWidget<UCheckBox>(UCheckBox::StaticClass(),TEXT("ClassicMovement"));
+ ClassicMovement->SetWidgetStyle(RoundToggle); ClassicMovement->SetContent(Label(TEXT("Classic movement"))); Box->AddChild(Fixed(ClassicMovement,272,20));
+ UACEHoverTooltipWidget::SetWidgetTooltip(ClassicMovement,FText::FromString(TEXT("Use retail spellcasting movement. Forward and backward travel waits for the casting animation. You can strafe, turn, and jump when the gesture permits.")));
+ StationaryMissileAttacks=WidgetTree->ConstructWidget<UCheckBox>(UCheckBox::StaticClass(),TEXT("StationaryMissileAttacks"));
+ StationaryMissileAttacks->SetWidgetStyle(RoundToggle); StationaryMissileAttacks->SetContent(Label(TEXT("Stand still to shoot"))); Box->AddChild(Fixed(StationaryMissileAttacks,272,20));
+ UACEHoverTooltipWidget::SetWidgetTooltip(StationaryMissileAttacks,FText::FromString(TEXT("Stop walking, running or strafing and land before firing a missile weapon. You can turn to aim.")));
  InvertMouseX=WidgetTree->ConstructWidget<UCheckBox>(UCheckBox::StaticClass(),TEXT("InvertMouseX"));
  InvertMouseY=WidgetTree->ConstructWidget<UCheckBox>(UCheckBox::StaticClass(),TEXT("InvertMouseY"));
  InvertMouseX->SetWidgetStyle(RoundToggle);InvertMouseX->SetContent(Label(TEXT("Invert mouse X (horizontal look)")));Box->AddChild(Fixed(InvertMouseX,272,20));
@@ -271,7 +384,8 @@ void UACEVideoSettingsWidget::RefreshResolutions()
  if(!Resolution)return;
  const FString Selected=Resolution->GetSelectedOption();
  Resolution->ClearOptions();
- for(const auto& Size:FACEDesktopDisplay::GetAvailableResolutions(Cast<AACEPlayerController>(GetOwningPlayer())))
+ const auto Mode=EWindowMode::Type(FMath::Clamp(WindowMode->GetSelectedIndex(),0,2));
+ for(const auto& Size:FACEDesktopDisplay::GetAvailableResolutions(Cast<AACEPlayerController>(GetOwningPlayer()),Mode))
   Resolution->AddOption(FString::Printf(TEXT("%d x %d"),Size.X,Size.Y));
  // Refresh when reopening after moving between monitors or hotplugging one.
  // Keep the user's unapplied selection, including a custom window size.
@@ -285,10 +399,10 @@ void UACEVideoSettingsWidget::ResetVideo()
 {
  TGuardValue<bool> Loading(LoadingSettings,true);
  auto* S=UGameUserSettings::GetGameUserSettings();if(!S||!Resolution)return;
+ WindowMode->SetSelectedIndex(int32(S->GetFullscreenMode()));
  RefreshResolutions();
  const auto R=S->GetScreenResolution(); ObservedResolution=R; ObservedWindowMode=int32(S->GetFullscreenMode()); const FString Value=FString::Printf(TEXT("%d x %d"),R.X,R.Y);
  if(Resolution->FindOptionIndex(Value)<0)Resolution->AddOption(Value);Resolution->SetSelectedOption(Value);
- WindowMode->SetSelectedIndex(int32(S->GetFullscreenMode()));
  const int32 Q=S->GetOverallScalabilityLevel();Quality->SetSelectedIndex(Q>=0?Q:5);
  const int32 FPS=FMath::RoundToInt(S->GetFrameRateLimit());const FString Limit=FPS>0?FString::FromInt(FPS):TEXT("Unlimited");
  if(FrameLimit->FindOptionIndex(Limit)<0)FrameLimit->AddOption(Limit);FrameLimit->SetSelectedOption(Limit);
@@ -298,21 +412,26 @@ void UACEVideoSettingsWidget::ResetVideo()
  for(int32 I=0;I<QualityLevels.Num();++I)QualityLevels[I]->SetSelectedIndex(Levels[I]);
  DynamicLighting->SetSelectedIndex(FMath::RoundToInt(ACERuntimeOptions::Get(TEXT("DynamicLightingQuality"))));
  for(auto& P:ValueSliders)P.Value->SetValue(ACERuntimeOptions::Get(*P.Key.ToString()));
+ for(const auto& P : FarTerrainChecks) P.Value->SetIsChecked(SavedFarTerrainCheck(P.Key));
  ChangeFieldOfView(GetPreviewFieldOfView());
  ChangeScreenBrightness(ValueSliders[TEXT("ScreenBrightness")]->GetValue());
  ChangeScreenContrast(ValueSliders[TEXT("Contrast")]->GetValue());
  ChangeEffectLightLimit(ValueSliders[TEXT("EffectLightLimit")]->GetValue());
- ActiveSoundOnly->SetIsChecked(ACERuntimeOptions::Get(TEXT("ActiveSoundOnly"))>.5f);
+ BackgroundAudio->SetIsChecked(ACERuntimeOptions::Get(TEXT("ActiveSoundOnly"))<=.5f);
  CameraAlignToSlope->SetIsChecked(ACERuntimeOptions::Get(TEXT("CameraAlignToSlope"))>.5f);
  Filtering->SetSelectedIndex(FMath::Clamp(FMath::FloorLog2(FMath::RoundToInt(ACERuntimeOptions::Get(TEXT("Anisotropy")))),0,4));
  if(auto* GI=GetGameInstance()) if(auto* Client=GI->GetSubsystem<UACEClientSubsystem>()) for(auto& P:CharacterChecks)P.Value->SetIsChecked(Client->IsCharacterOptionSet(P.Key));
  if(MouseTurnSpeed)MouseTurnSpeed->SetValue(ACECameraSettings::GetMouseTurnSpeed());
  InvertMouseX->SetIsChecked(ACECameraSettings::GetInvertMouseX());InvertMouseY->SetIsChecked(ACECameraSettings::GetInvertMouseY());
  ToggleMouseLook->SetIsChecked(ACECameraSettings::GetToggleMouseLook());
+ ClassicMovement->SetIsChecked(ACERuntimeOptions::ClassicMovement());
+ StationaryMissileAttacks->SetIsChecked(ACERuntimeOptions::StationaryMissileAttacks());
  DesktopScale->SetSelectedIndex(FMath::RoundToInt((ACERuntimeOptions::Get(TEXT("DesktopUIScale"))-1.f)*4.f));
  CursorScale->SetValue(ACERuntimeOptions::Get(TEXT("CursorScale")));
  CursorScaleLabel->SetText(FText::FromString(FString::Printf(TEXT("%d%%"),FMath::RoundToInt(CursorScale->GetValue()*100.f))));
  ObjectGlow->SetIsChecked(ACERuntimeOptions::Get(TEXT("ObjectGlow"))>.5f);
+ UniformDungeonLighting->SetIsChecked(ACERuntimeOptions::Get(TEXT("UniformDungeonLighting"))>.5f);
+ RefreshLegionsOptions();
  ConstrainUIWindows->SetIsChecked(ACERuntimeOptions::Get(TEXT("ConstrainUIWindows"))>.5f);
  RefreshFrameRateOption();
  ChatFontFace->SetSelectedIndex(FMath::RoundToInt(ACERuntimeOptions::Get(TEXT("ChatFontFace"))));
@@ -368,16 +487,20 @@ bool UACEVideoSettingsWidget::HasPendingChanges() const
  const int32 Levels[]={S->GetTextureQuality(),S->GetViewDistanceQuality(),S->GetShadowQuality(),S->GetVisualEffectQuality(),S->GetPostProcessingQuality(),S->GetAntiAliasingQuality(),S->GetFoliageQuality(),S->GetShadingQuality()};
  for(int32 I=0;I<QualityLevels.Num();++I) if(QualityLevels[I]->GetSelectedIndex()!=Levels[I]) return true;
  for(const auto& P:ValueSliders) if(!FMath::IsNearlyEqual(P.Value->GetValue(),ACERuntimeOptions::Get(*P.Key.ToString()))) return true;
- if(ActiveSoundOnly->IsChecked()!=(ACERuntimeOptions::Get(TEXT("ActiveSoundOnly"))>.5f)
+ for(const auto& P : FarTerrainChecks) if(P.Value->IsChecked() != SavedFarTerrainCheck(P.Key)) return true;
+ if(BackgroundAudio->IsChecked()!=(ACERuntimeOptions::Get(TEXT("ActiveSoundOnly"))<=.5f)
   || Filtering->GetSelectedIndex()!=FMath::Clamp(FMath::FloorLog2(FMath::RoundToInt(ACERuntimeOptions::Get(TEXT("Anisotropy")))),0,4)) return true;
  if(auto* GI=GetGameInstance()) if(auto* Client=GI->GetSubsystem<UACEClientSubsystem>())
   for(const auto& P:CharacterChecks) if(P.Value->IsChecked()!=Client->IsCharacterOptionSet(P.Key)) return true;
  return InvertMouseX->IsChecked()!=ACECameraSettings::GetInvertMouseX()
   || CameraAlignToSlope->IsChecked()!=(ACERuntimeOptions::Get(TEXT("CameraAlignToSlope"))>.5f)
   || ToggleMouseLook->IsChecked()!=ACECameraSettings::GetToggleMouseLook()
+  || ClassicMovement->IsChecked()!=ACERuntimeOptions::ClassicMovement()
+  || StationaryMissileAttacks->IsChecked()!=ACERuntimeOptions::StationaryMissileAttacks()
   || InvertMouseY->IsChecked()!=ACECameraSettings::GetInvertMouseY()
   || DesktopScale->GetSelectedIndex()!=FMath::RoundToInt((ACERuntimeOptions::Get(TEXT("DesktopUIScale"))-1.f)*4.f)
   || ObjectGlow->IsChecked()!=(ACERuntimeOptions::Get(TEXT("ObjectGlow"))>.5f)
+  || UniformDungeonLighting->IsChecked()!=(ACERuntimeOptions::Get(TEXT("UniformDungeonLighting"))>.5f)
   || ConstrainUIWindows->IsChecked()!=(ACERuntimeOptions::Get(TEXT("ConstrainUIWindows"))>.5f)
   || ShowFrameRate->IsChecked()!=(ACERuntimeOptions::Get(TEXT("ShowFrameRate"))>.5f)
   || ChatFontFace->GetSelectedIndex()!=FMath::RoundToInt(ACERuntimeOptions::Get(TEXT("ChatFontFace")))
@@ -428,11 +551,17 @@ void UACEVideoSettingsWidget::ChangeQuality(FString, ESelectInfo::Type)
 
 void UACEVideoSettingsWidget::ApplyRuntimeOptions()
 {
+ const bool bHadExtendedHorizon = PersonalSkyHorizon::IsEnabled();
  for(const auto& P:ValueSliders) ACERuntimeOptions::Set(*P.Key.ToString(),P.Value->GetValue());
+ for(const auto& P : FarTerrainChecks) ACERuntimeOptions::Set(*P.Key,P.Value->IsChecked() ? 1.f : 0.f);
+ if(bHadExtendedHorizon != PersonalSkyHorizon::IsEnabled()) PersonalSkyHorizon::RebuildSky();
  ACERuntimeOptions::Set(TEXT("DynamicLightingQuality"),DynamicLighting->GetSelectedIndex());
  ApplyInterfaceOptions();
- ACERuntimeOptions::Set(TEXT("ActiveSoundOnly"),ActiveSoundOnly->IsChecked()?1:0);
+ // Preserve existing profiles: the legacy key is the inverse of this toggle.
+ ACERuntimeOptions::Set(TEXT("ActiveSoundOnly"),BackgroundAudio->IsChecked()?0:1);
  ACERuntimeOptions::Set(TEXT("CameraAlignToSlope"),CameraAlignToSlope->IsChecked()?1:0);
+ ACERuntimeOptions::Set(TEXT("ClassicMovement"),ClassicMovement->IsChecked()?1:0);
+ ACERuntimeOptions::Set(TEXT("StationaryMissileAttacks"),StationaryMissileAttacks->IsChecked()?1:0);
  ACERuntimeOptions::Set(TEXT("Anisotropy"),float(1<<FMath::Clamp(Filtering->GetSelectedIndex(),0,4)));
  if(auto* GI=GetGameInstance()) if(auto* Client=GI->GetSubsystem<UACEClientSubsystem>()) for(auto& P:CharacterChecks)Client->SendSetSingleCharacterOption(P.Key,P.Value->IsChecked());
  ACERuntimeOptions::Apply();
@@ -447,6 +576,7 @@ void UACEVideoSettingsWidget::ApplyInterfaceOptions()
  if(DesktopScale->GetSelectedIndex()>=0) ACERuntimeOptions::Set(TEXT("DesktopUIScale"),1.f+DesktopScale->GetSelectedIndex()*.25f);
  if(CursorScale) ACERuntimeOptions::Set(TEXT("CursorScale"),CursorScale->GetValue());
  ACERuntimeOptions::Set(TEXT("ObjectGlow"),ObjectGlow->IsChecked()?1.f:0.f);
+ ACERuntimeOptions::Set(TEXT("UniformDungeonLighting"),UniformDungeonLighting->IsChecked()?1.f:0.f);
  ACERuntimeOptions::Set(TEXT("ConstrainUIWindows"),ConstrainUIWindows->IsChecked()?1.f:0.f);
  ACERuntimeOptions::Set(TEXT("ShowFrameRate"),ShowFrameRate->IsChecked()?1.f:0.f);
  if(ChatFontFace->GetSelectedIndex()>=0) ACERuntimeOptions::Set(TEXT("ChatFontFace"),ChatFontFace->GetSelectedIndex());
@@ -477,6 +607,138 @@ void UACEVideoSettingsWidget::ChangeObjectGlow(bool bEnabled)
   ACERuntimeOptions::Set(TEXT("ObjectGlow"),Value);
   if(GConfig)GConfig->Flush(false,GGameUserSettingsIni);
  }
+}
+
+void UACEVideoSettingsWidget::ChangeUniformDungeonLighting(bool bEnabled)
+{
+ if(LoadingSettings || (ACERuntimeOptions::Get(TEXT("UniformDungeonLighting"))>.5f)==bEnabled) return;
+ ACERuntimeOptions::Set(TEXT("UniformDungeonLighting"),bEnabled?1.f:0.f);
+ ACERuntimeOptions::Apply();
+}
+
+void UACEVideoSettingsWidget::ChangeLegionsSky(bool bEnabled)
+{
+ if (LoadingSettings || bEnabled==ACERuntimeOptions::LegionsSky()) return;
+ ACERuntimeOptions::Set(TEXT("LegionsSky"),bEnabled ? 1.f : 0.f);
+ ACERuntimeOptions::Apply();
+}
+
+void UACEVideoSettingsWidget::RefreshLegionsOptions()
+{
+ TGuardValue<bool> Guard(LoadingSettings,true);
+ bool HasEnvironment=false, HasCards=false, HasDerethTrees=false, HasGroundDetail=false, HasBoulders=false;
+ const bool HasSky=ACELegionsSky::HasCache(nullptr,&HasEnvironment,&HasCards,&HasDerethTrees,&HasGroundDetail,&HasBoulders);
+ LegionsSky->SetIsEnabled(HasSky);
+ LegionsSky->SetIsChecked(HasSky && ACERuntimeOptions::LegionsSky());
+ for (const auto& Choice : LegionsEnvironmentChecks)
+ {
+  const bool Available=Choice.Key==TEXT("LegionsGroundCover") ? HasCards : Choice.Key==TEXT("LegionsBoulders") ? HasBoulders : HasEnvironment;
+  Choice.Value->SetIsEnabled(Available);
+  Choice.Value->SetIsChecked(Available && ACERuntimeOptions::Get(*Choice.Key)>.5f);
+ }
+ if (HasEnvironment && !HasCards)
+  LegionsStatus->SetText(FText::FromString(TEXT("Reimport your Legions DAT to add interactive grass.")));
+ else if (HasEnvironment && !HasDerethTrees)
+  LegionsStatus->SetText(FText::FromString(TEXT("Reimport your Legions DAT to add trees across Dereth.")));
+ else if (HasDerethTrees && !HasGroundDetail)
+  LegionsStatus->SetText(FText::FromString(TEXT("Reimport your Legions DAT to add ground detail.")));
+ else if (HasGroundDetail && !HasBoulders)
+  LegionsStatus->SetText(FText::FromString(TEXT("Reimport your Legions DAT to add boulder textures.")));
+ else if (HasSky && !HasEnvironment)
+  LegionsStatus->SetText(FText::FromString(TEXT("Reimport your Legions DAT to add outdoor textures and trees.")));
+}
+
+void UACEVideoSettingsWidget::ChangeLegionsEnvironment(bool)
+{
+ if (LoadingSettings) return;
+ for (const auto& Choice : LegionsEnvironmentChecks)
+  if (Choice.Value->GetIsEnabled()) ACERuntimeOptions::Set(*Choice.Key,Choice.Value->IsChecked()?1.f:0.f);
+ ACERuntimeOptions::Apply();
+ LegionsStatus->SetText(FText::FromString(TEXT("Outdoor artwork updated.")));
+}
+
+void UACEVideoSettingsWidget::BrowseLegionsDat()
+{
+#if PLATFORM_WINDOWS
+ const HRESULT Init=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+ IFileOpenDialog* Dialog=nullptr;
+ HRESULT Result=CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&Dialog));
+ if (SUCCEEDED(Result))
+ {
+  DWORD Options=0; Dialog->GetOptions(&Options);
+  Dialog->SetOptions(Options|FOS_FORCEFILESYSTEM|FOS_FILEMUSTEXIST|FOS_NOCHANGEDIR);
+  const COMDLG_FILTERSPEC Filter{L"Legions portal.dat",L"portal.dat"};
+  Dialog->SetFileTypes(1,&Filter); Dialog->SetTitle(L"Select your AC2 Legions portal.dat");
+  Result=Dialog->Show(static_cast<HWND>(const_cast<void*>(FSlateApplication::Get().FindBestParentWindowHandleForDialogs(GetCachedWidget()))));
+  IShellItem* Item=nullptr;
+  if (SUCCEEDED(Result)) Result=Dialog->GetResult(&Item);
+  if (Item)
+  {
+   PWSTR Path=nullptr; Result=Item->GetDisplayName(SIGDN_FILESYSPATH,&Path);
+   if (SUCCEEDED(Result)) { LegionsDirectory->SetText(FText::FromString(Path)); LegionsStatus->SetText(FText::GetEmpty()); }
+   CoTaskMemFree(Path); Item->Release();
+  }
+  Dialog->Release();
+ }
+ if (SUCCEEDED(Init)) CoUninitialize();
+ if (FAILED(Result) && Result!=HRESULT_FROM_WIN32(ERROR_CANCELLED))
+  LegionsStatus->SetText(FText::FromString(TEXT("Could not open the file picker. Enter the folder or portal.dat path.")));
+#elif PLATFORM_LINUX
+ using FWeakWidget=TWeakObjectPtr<UACEVideoSettingsWidget>;
+ LegionsBrowse->SetIsEnabled(false);
+ static const SDL_DialogFileFilter Filter{"AC2 DAT files","dat"};
+ SDL_ShowOpenFileDialog([](void* Context,const char* const* Files,int)
+ {
+  TUniquePtr<FWeakWidget> Weak(static_cast<FWeakWidget*>(Context));
+  const FString Path=Files && Files[0] ? UTF8_TO_TCHAR(Files[0]) : TEXT("");
+  AsyncTask(ENamedThreads::GameThread,[Weak=*Weak,Path,Failed=!Files]()
+  {
+   if (auto* Widget=Weak.Get())
+   {
+    Widget->LegionsBrowse->SetIsEnabled(Widget->LegionsImport->GetIsEnabled());
+    if (!Path.IsEmpty()) { Widget->LegionsDirectory->SetText(FText::FromString(Path)); Widget->LegionsStatus->SetText(FText::GetEmpty()); }
+    if (Failed) Widget->LegionsStatus->SetText(FText::FromString(TEXT("Could not open the file picker. Enter the folder or portal.dat path.")));
+   }
+  });
+ },new FWeakWidget(this),static_cast<SDL_Window*>(const_cast<void*>(FSlateApplication::Get().FindBestParentWindowHandleForDialogs(GetCachedWidget()))),&Filter,1,nullptr,false);
+#endif
+}
+
+void UACEVideoSettingsWidget::ImportLegionsSky()
+{
+ const FString Input=LegionsDirectory->GetText().ToString().TrimStartAndEnd();
+ if (Input.IsEmpty())
+ {
+  LegionsStatus->SetText(FText::FromString(TEXT("Enter the folder containing your AC2 portal.dat.")));
+  return;
+ }
+ LegionsImport->SetIsEnabled(false);
+ LegionsDirectory->SetIsEnabled(false);
+ if (LegionsBrowse) LegionsBrowse->SetIsEnabled(false);
+ LegionsStatus->SetText(FText::FromString(TEXT("Importing artwork from your AC2 DATs…")));
+ const FString Destination=ACELegionsSky::CachePath();
+ Async(EAsyncExecution::ThreadPool,[Weak=TWeakObjectPtr<UACEVideoSettingsWidget>(this),Input,Destination]()
+ {
+  FString Error;
+  const bool Ok=ACELegionsSky::Import(Input,Destination,Error);
+  AsyncTask(ENamedThreads::GameThread,[Weak,Ok,Error=MoveTemp(Error)]() mutable
+  {
+   if (Ok) ACERuntimeOptions::Apply();
+   if (auto* Widget=Weak.Get())
+   {
+    Widget->LegionsImport->SetIsEnabled(true);
+    Widget->LegionsDirectory->SetIsEnabled(true);
+    if (Widget->LegionsBrowse) Widget->LegionsBrowse->SetIsEnabled(true);
+    Widget->LegionsStatus->SetText(FText::FromString(Ok ? TEXT("Imported. Choose the artwork to use.") : Error));
+    if (Ok)
+    {
+     Widget->RefreshLegionsOptions();
+     if (!Widget->LegionsEnvironmentChecks.FindChecked(TEXT("LegionsTrees"))->GetIsEnabled())
+      Widget->LegionsStatus->SetText(FText::FromString(TEXT("Sky imported. These DATs lack supported outdoor artwork.")));
+    }
+   }
+  });
+ });
 }
 
 void UACEVideoSettingsWidget::ChangeMouseTurnSpeed(float Value)
@@ -515,11 +777,15 @@ void UACEVideoSettingsWidget::DefaultsVideo()
 {
  if(!Resolution)return;
  WindowMode->SetSelectedIndex(0); Quality->SetSelectedIndex(2); FrameLimit->SetSelectedIndex(0); VSync->SetIsChecked(false);
- for(const auto& O:ACERuntimeOptions::Values) if(auto* V=ValueSliders.Find(O.Key))(*V)->SetValue(O.Default);
+ for(const auto& O:ACERuntimeOptions::Values)
+ {
+  if(auto* V=ValueSliders.Find(O.Key)) (*V)->SetValue(O.Default);
+  if(auto* Check=FarTerrainChecks.Find(O.Key)) (*Check)->SetIsChecked(O.Default > .5f);
+ }
  ChangeFieldOfView(GetPreviewFieldOfView());
  ChangeScreenBrightness(ValueSliders[TEXT("ScreenBrightness")]->GetValue());
  ChangeScreenContrast(ValueSliders[TEXT("Contrast")]->GetValue());
- ActiveSoundOnly->SetIsChecked(true); Filtering->SetSelectedIndex(4);
+ BackgroundAudio->SetIsChecked(false); Filtering->SetSelectedIndex(4);
  CameraAlignToSlope->SetIsChecked(true);
  for(UComboBoxString* C:QualityLevels)C->SetSelectedIndex(2);
  DynamicLighting->SetSelectedIndex(2);
@@ -527,8 +793,14 @@ void UACEVideoSettingsWidget::DefaultsVideo()
  ResetMouseTurnSpeed();
  InvertMouseX->SetIsChecked(false);InvertMouseY->SetIsChecked(false);DesktopScale->SetSelectedIndex(0);
  ToggleMouseLook->SetIsChecked(false);
+ ClassicMovement->SetIsChecked(false);
+ StationaryMissileAttacks->SetIsChecked(false);
  CursorScale->SetValue(1.f); ChangeCursorScale(1.f);
  ObjectGlow->SetIsChecked(true); ChangeObjectGlow(true);
+ UniformDungeonLighting->SetIsChecked(false); ChangeUniformDungeonLighting(false);
+ LegionsSky->SetIsChecked(false); ChangeLegionsSky(false);
+ for (auto& Choice : LegionsEnvironmentChecks) Choice.Value->SetIsChecked(false);
+ ChangeLegionsEnvironment(false);
  ConstrainUIWindows->SetIsChecked(true);
  ShowFrameRate->SetIsChecked(false);
  ChatFontFace->SetSelectedIndex(2); ChatFontSize->SetSelectedIndex(1);

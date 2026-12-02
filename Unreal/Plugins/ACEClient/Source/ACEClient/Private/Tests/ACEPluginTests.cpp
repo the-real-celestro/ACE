@@ -29,16 +29,24 @@
 #include "Engine/GameInstance.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "HAL/FileManager.h"
+#include "HAL/PlatformFileManager.h"
 #include "Misc/Paths.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "Misc/ScopeExit.h"
 #include "Misc/App.h"
 #include "Slate/WidgetRenderer.h"
+#include "Framework/Application/SlateApplication.h"
+#include "Widgets/SVirtualWindow.h"
+#include "Widgets/Layout/SDPIScaler.h"
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SScrollBox.h"
 #include "Widgets/Input/SCheckBox.h"
 #include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SEditableTextBox.h"
+#include "Widgets/Views/SListView.h"
+#include "Mods/ACEWaypointAtlas.h"
+#include "Mods/ACEWaypointFilePicker.h"
 #include "Widgets/Text/STextBlock.h"
 #include "ImageUtils.h"
 #include "RenderingThread.h"
@@ -49,6 +57,37 @@ namespace
 {
     TSharedPtr<FJsonObject> Json(const TCHAR* Text)
     { TSharedPtr<FJsonObject> O; FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), O); return O; }
+    TSharedPtr<SWidget> FindControl(TSharedRef<SWidget> W,FName Name)
+    {
+        if(W->GetTag()==Name||W->GetType()==Name)return W;
+        if(W->GetType()==TEXT("SACEPluginButton"))
+        {
+            const auto Content=StaticCastSharedRef<SButton>(W)->GetContent();
+            if(Content->GetType()==TEXT("SACEPluginText") && StaticCastSharedRef<STextBlock>(Content)->GetText().ToString()==Name.ToString())return W;
+        }
+        auto Children=W->GetChildren();
+        for(int32 I=0;I<Children->Num();++I)if(auto Found=FindControl(Children->GetChildAt(I),Name))return Found;
+        return nullptr;
+    }
+    bool IsControlEnabled(TSharedRef<SWidget> W,const TSharedPtr<SWidget>& Target,bool ParentEnabled=true)
+    {
+        const bool Enabled=ParentEnabled&&W->IsEnabled();
+        if(W==Target)return Enabled;
+        auto Children=W->GetChildren();
+        for(int32 I=0;I<Children->Num();++I)if(IsControlEnabled(Children->GetChildAt(I),Target,Enabled))return true;
+        return false;
+    }
+    bool SameWaypointLocations(const TArray<FACEWaypointLandmark>& Expected,const TArray<FACEWaypointLandmark>& Actual)
+    {
+        if(Expected.Num()!=Actual.Num())return false;
+        for(int32 I=0;I<Expected.Num();++I)
+        {
+            const auto& A=Expected[I];const auto& B=Actual[I];
+            if(A.Name!=B.Name||A.Type!=B.Type||!A.Coordinates.Equals(B.Coordinates,1.e-9)
+                ||A.TravelExit.IsSet()!=B.TravelExit.IsSet()||(A.TravelExit&&!A.TravelExit->Equals(*B.TravelExit,1.e-9)))return false;
+        }
+        return true;
+    }
 }
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FACEPluginVMTest,"ACE.Plugins.Runtime",
     EAutomationTestFlags::EditorContext|EAutomationTestFlags::ClientContext|EAutomationTestFlags::EngineFilter)
@@ -310,7 +349,7 @@ bool FACEPluginHostTest::RunTest(const FString&)
     TestFalse(TEXT("War and void never use fast-buff movement"),ACEPluginCastMotion::FastBuff(1,25,0,0)||ACEPluginCastMotion::FastBuff(5,25,0,0));
     const FString Root=FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir()/TEXT("Automation")/(TEXT("PluginTest-")+FGuid::NewGuid().ToString(EGuidFormats::Digits)));
     H->StorageRoot=Root;H->Settings=MakeShared<FJsonObject>();H->Discover();
-    TestTrue(TEXT("UCM Micro is discovered as a controls-only plugin"),H->Find(TEXT("ucmmicro"))&&H->Find(TEXT("ucmmicro"))->Permissions.IsEmpty());
+    TestTrue(TEXT("UCM Micro has its own opt-in policy"),H->Find(TEXT("ucmmicro"))&&H->Find(TEXT("ucmmicro"))->UsesCompactControls()&&!H->Find(TEXT("ucmmicro"))->Enabled);
     {
         auto Queue=[&](){auto E=Json(TEXT(R"({"target":100,"spell":42,"category":42,"power":100,"duration":120,"confirmation":"You cast Magic Yield Other I on Target","resist":"Target resists your spell"})"));E->SetNumberField(TEXT("sent"),FPlatformTime::Seconds());H->PendingDebuffCasts.Add(MakeShared<FJsonValueObject>(E));};
         Queue();H->ObserveUseDone(0);TestTrue(TEXT("UseDone alone never confirms offensive enchantments"),H->Debuffs.IsEmpty());
@@ -390,28 +429,384 @@ bool FACEPluginHostTest::RunTest(const FString&)
     const FString SavedCharacterProfile=H->UCMSectionName(TEXT("Character"));
     H->Discover();P=H->Find(TEXT("ucm"));
     TestTrue(TEXT("Waypoint discovered and ready without automation"),H->IsWaypointEnabled());
+    {
+        FVector2D IdleDestination;uint32 IdleDungeon=0;
+        TestFalse(TEXT("Idle arrow fixture has no navigation destination"),H->GetWaypoint(IdleDestination,IdleDungeon));
+        const FString WaypointId=TEXT("waypoint"),ArrowId=TEXT("waypoint.arrow");
+        const FString OriginalProfile=H->ProfileJson(WaypointId);
+        const auto LegacyProfile=Json(*OriginalProfile);
+        LegacyProfile->SetBoolField(TEXT("arrow"),false);
+        H->SaveProfileData(WaypointId,TEXT("Legacy"),LegacyProfile,false);
+        H->Discover();
+        TestFalse(TEXT("Upgrading preserves a legacy profile's hidden idle arrow"),H->ShouldShowWaypointArrow());
+        TestTrue(TEXT("Save another Waypoint profile with its original visible default"),H->SaveProfile(WaypointId,TEXT("Default"),OriginalProfile,false));
+        auto Panel=H->MakeWaypointPanel();
+        auto Preview=FindControl(Panel,TEXT("Waypoint.ArrowPreview"));
+        auto Checkbox=StaticCastSharedPtr<SCheckBox>(FindControl(Panel,TEXT("Waypoint.ShowFloatingArrow")));
+        if(!TestTrue(TEXT("Found the arrow checkbox and coordinate preview in Waypoint settings"),Checkbox&&Preview))return false;
+        Panel->SlatePrepass(1.f);
+        TestTrue(TEXT("Reopening Waypoint settings with no destination hides the coordinate preview"),Preview->GetVisibility()==EVisibility::Collapsed);
+        TestTrue(TEXT("Hidden state is reflected by the checkbox"),Checkbox->GetCheckedState()==ECheckBoxState::Unchecked);
+        Checkbox->ToggleCheckedState();Panel->SlatePrepass(1.f);
+        auto IdleDock=SNew(SACEPluginDesktop).Host(H);
+        TestTrue(TEXT("Explicitly showing the idle arrow enables both preview and HUD"),Preview->GetVisibility().IsVisible()&&IdleDock->IsOpen(ArrowId));
+        TestEqual(TEXT("Existing settings start with the original arrow size"),H->WaypointArrowScale(),1.f);
+        auto* Manager=GI->GetSubsystem<UACEClientSubsystem>()->GetUIElementManager();
+        Manager->SetUiLocked(true);
+        IdleDock->Resize(ArrowId,FVector2D(-145,-112.5),false);
+        TestEqual(TEXT("The locked HUD ignores resize attempts"),H->WaypointArrowScale(),1.f);
+        Manager->SetQuickShowUi(true);
+        if(FApp::CanEverRender())
+        {
+            const FVector2D Size(1024,768);
+            auto Window=SNew(SVirtualWindow).Size(Size);
+            Window->SetContent(SNew(SDPIScaler).DPIScale(1.35f)[IdleDock]);
+            auto& App=FSlateApplication::Get();
+            App.RegisterVirtualWindow(Window);
+            FWidgetRenderer Renderer(false,true);
+            auto* Target=FWidgetRenderer::CreateTargetFor(Size,TF_Bilinear,true);
+            ON_SCOPE_EXIT{App.ReleaseAllPointerCapture();App.UnregisterVirtualWindow(Window);Target->ReleaseResource();};
+            auto Frame=[&]{++GFrameCounter;Renderer.DrawWindow(Target,Window->GetHittestGrid(),Window,1.f,Size,.016f);FlushRenderingCommands();};
+            Frame();Frame();
+            auto& Arrow=IdleDock->Windows[ArrowId];
+            const auto Grip=FindControl(Arrow.Widget.ToSharedRef(),TEXT("PluginResizeGrip"));
+            if(!TestTrue(TEXT("The floating arrow has a resize grip"),Grip.IsValid()))return false;
+            const auto G=Grip->GetCachedGeometry();
+            const FVector2D From=G.LocalToAbsolute(G.GetLocalSize()*.5);
+            const FVector2D To=G.LocalToAbsolute(FVector2D(G.GetLocalSize())*.5-FVector2D(145,112.5));
+            auto Path=[&](const FVector2D& At){return App.LocateWindowUnderMouse(At,{Window},false,0);};
+            TestTrue(TEXT("Quick-show exposes the actual corner to hit testing"),Path(From).ContainsWidget(Grip.Get()));
+            const auto Origin=Arrow.Position;
+            App.RoutePointerDownEvent(Path(From),FPointerEvent(0,From,From,{EKeys::LeftMouseButton},EKeys::LeftMouseButton,0,FModifierKeysState()));
+            App.RoutePointerMoveEvent(Path(To),FPointerEvent(0,To,From,{EKeys::LeftMouseButton},EKeys::Invalid,0,FModifierKeysState()),false);
+            App.RoutePointerUpEvent(Path(To),FPointerEvent(0,To,To,{},EKeys::LeftMouseButton,0,FModifierKeysState()));
+            TestEqual(TEXT("Dragging the HUD corner halves both axes at 135 percent DPI"),H->WaypointArrowScale(),.5f,.001f);
+            TestEqual(TEXT("Corner resizing keeps the arrow anchored"),Arrow.Position,Origin);
+        }
+        IdleDock->Resize(ArrowId,FVector2D(600,600),false);
+        TestEqual(TEXT("Dragging outward restores the original size"),H->WaypointArrowScale(),1.f);
+        IdleDock->Resize(ArrowId,FVector2D(-600,-600),false);
+        IdleDock->Resize(ArrowId,FVector2D::ZeroVector,true);
+        Manager->SetQuickShowUi(false);
+        TestEqual(TEXT("The arrow remains grabbable at its minimum size"),H->WaypointArrowScale(),.25f);
+        Panel->SlatePrepass(1.f);
+        TestEqual(TEXT("The settings preview tracks the resized HUD"),FVector2D(Preview->GetDesiredSize()),FVector2D(72.5,56.25));
+        IdleDock->Tick(FGeometry::MakeRoot(FVector2D(1920,1080),FSlateLayoutTransform()),1,.016f);
+        const auto ArrowBounds=IdleDock->Windows[ArrowId].Slot->GetOffset();
+        TestEqual(TEXT("The open HUD arrow's drag area shrinks with its content"),FVector2D(ArrowBounds.Right,ArrowBounds.Bottom),FVector2D(72.5,56.25));
+        FString SavedSettings;
+        if(!TestTrue(TEXT("Arrow settings were written to disk"),FFileHelper::LoadFileToString(SavedSettings,*(Root/TEXT("settings.json")))))return false;
+        H->Settings=Json(*SavedSettings);
+        if(!TestTrue(TEXT("Saved Waypoint settings parse on login"),H->Settings.IsValid()))return false;
+        TestEqual(TEXT("The smaller arrow size persists on disk"),H->WaypointArrowScale(),.25f);
+        Checkbox->ToggleCheckedState();Panel->SlatePrepass(1.f);IdleDock->Refresh();
+        TestTrue(TEXT("Unchecking the idle arrow hides the settings preview and HUD"),Preview->GetVisibility()==EVisibility::Collapsed&&!IdleDock->IsOpen(ArrowId));
+        IdleDock->Toggle(ArrowId);IdleDock->Refresh();
+        TestFalse(TEXT("Generic window toggle cannot reopen a disabled idle arrow"),IdleDock->IsOpen(ArrowId));
+        Checkbox->ToggleCheckedState();IdleDock->Refresh();IdleDock->Toggle(ArrowId);IdleDock->Refresh();
+        TestFalse(TEXT("Closing an enabled idle arrow persists through dock refresh"),H->WaypointOption(TEXT("arrow"))||IdleDock->IsOpen(ArrowId));
+        H->SetEnabled(WaypointId,false);H->SetEnabled(WaypointId,true);
+        H->LoadProfile(WaypointId,TEXT("Default"));H->Discover();P=H->Find(TEXT("ucm"));
+        TestEqual(TEXT("Arrow size survives reloading while hidden"),H->WaypointArrowScale(),.25f);
+        H->SetWaypointArrowScale(1.f);
+        auto LoginDock=SNew(SACEPluginDesktop).Host(H);
+        TestFalse(TEXT("Plugin restart, profile reload and HUD recreation preserve the idle opt-out"),H->ShouldShowWaypointArrow()||LoginDock->IsOpen(ArrowId));
+    }
     TestTrue(TEXT("Chat/manual waypoint accepted"),H->SetWaypoint(TEXT("42.0N, 33.6E")));
     H->SetWaypointOption(TEXT("distance"),false);
     H->SavePluginWindowPosition(TEXT("waypoint.arrow"),FVector2D(350,20));
     H->Discover();P=H->Find(TEXT("ucm"));FVector2D Destination;uint32 Dungeon=0;
     TestTrue(TEXT("Waypoint destination survives reload"),H->GetWaypoint(Destination,Dungeon));
     TestEqual(TEXT("Destination preserved"),Destination,FVector2D(33.6,42));
+    TestFalse(TEXT("Navigating and reloading preserve a hidden arrow"),H->WaypointOption(TEXT("arrow")));
     TestFalse(TEXT("Distance preference persists"),H->WaypointOption(TEXT("distance")));
     TestEqual(TEXT("Arrow position persists"),H->GetPluginWindowPosition(TEXT("waypoint.arrow"),FVector2D::ZeroVector),FVector2D(350,20));
     H->SetEnabled(TEXT("waypoint"),false);H->SetWaypoint(FVector2D(1,2));H->GetWaypoint(Destination,Dungeon);
     TestEqual(TEXT("Disabled plugin cannot navigate"),Destination,FVector2D(33.6,42));H->SetEnabled(TEXT("waypoint"),true);
-    const FString Atlas=Root/TEXT("atlas.xml");
-    FFileHelper::SaveStringToFile(TEXT("<locations><loc name=\"Test portal\" type=\"Portal\" NS=\"42.0\" EW=\"33.6\" /></locations>"),*Atlas);
-    TestTrue(TEXT("GoArrow atlas imports without a DLL"),H->ImportWaypointLocations(Atlas));
-    TestEqual(TEXT("Imported location count"),H->GetWaypointLocations().Num(),1);
+    const FString Atlas=Root/TEXT("locations with spaces.xml");
+    FFileHelper::SaveStringToFile(TEXT("<locations><loc name=\"Test portal\" type=\"Portal\" NS=\"0\" EW=\"1\" exitNS=\"0\" exitEW=\"55\"/>")
+        TEXT("<loc name=\"Test village\" type=\"Town\" NS=\"0\" EW=\"56\"/><loc name=\"Closed gate\" type=\"Portal\" NS=\"0\" EW=\"0\" exitNS=\"0\" exitEW=\"56\" use=\"False\"/></locations>"),*Atlas);
+    {
+        auto Panel=H->MakeWaypointPanel();
+        auto Click=[&](const TCHAR* Name)
+        {
+            auto B=StaticCastSharedPtr<SButton>(FindControl(Panel,Name));
+            if(!TestTrue(Name,B.IsValid()))return;
+            B->UpdateAllAttributes();Panel->SlatePrepass(1.f);
+            // SimulateClick alone bypasses disabled ancestors. Check the same
+            // inherited enablement the user sees before exercising navigation.
+            if(TestTrue(*FString::Printf(TEXT("%s is enabled through its widget ancestry"),Name),IsControlEnabled(Panel,B)))B->SimulateClick();
+            B->UpdateAllAttributes();Panel->SlatePrepass(1.f);
+        };
+        const auto Bundled=H->GetWaypointLocations();
+        if(!TestTrue(TEXT("The included atlas supplies towns and portal exits before import"),
+            Bundled.ContainsByPredicate([](const auto& P){return P.Name==TEXT("Arwic")&&P.Type==TEXT("Town")&&P.Coordinates.Equals(FVector2D(56.6,33.3),.001);})
+            &&Bundled.ContainsByPredicate([](const auto& P){return P.TravelExit.IsSet();})&&H->bWaypointAtlasHasRoutingData))return false;
+        TestFalse(TEXT("Using the included atlas does not create a personal import"),IFileManager::Get().FileExists(*(H->UserDirectory()/TEXT("Waypoint/locations.json"))));
+        auto BundledUnchanged=[&]{return SameWaypointLocations(Bundled,H->GetWaypointLocations());};
+        ACEWaypointFilePicker::FComplete PickerComplete;
+        FString PickerInitialPath;int32 PickerRequests=0;
+        ACEWaypointFilePicker::SetTestPicker([&](const FString& InitialPath,ACEWaypointFilePicker::FComplete Complete)
+        {PickerInitialPath=InitialPath;++PickerRequests;PickerComplete=MoveTemp(Complete);});
+        ON_SCOPE_EXIT
+        {
+            if(PickerComplete){auto Finish=MoveTemp(PickerComplete);Finish(FString(),FString(),true);}
+            ACEWaypointFilePicker::SetTestPicker({});
+        };
+        auto PathBox=StaticCastSharedPtr<SEditableTextBox>(FindControl(Panel,TEXT("Waypoint.AtlasPath")));
+        auto Browse=FindControl(Panel,TEXT("Waypoint.BrowseLocations"));
+        if(!TestTrue(TEXT("XML Browse is distinct from viewing the imported atlas"),PathBox&&Browse
+            &&Browse==FindControl(Panel,TEXT("Browse XML file"))
+            &&FindControl(Panel,TEXT("Search locations")).IsValid()))return false;
+        auto CompletePicker=[&](const FString& Path,const FString& Error,bool Cancelled)
+        {
+            auto Finish=MoveTemp(PickerComplete);Finish(Path,Error,Cancelled);
+            // Deferred dialog completion changes a cached Slate enabled attribute;
+            // process the same attribute/layout update the next UI frame performs.
+            Browse->UpdateAllAttributes();Panel->SlatePrepass(1.f);
+        };
+        TestTrue(TEXT("XML Browse is enabled before importing"),PathBox->GetText().IsEmpty()&&IsControlEnabled(Panel,Browse));
+        Click(TEXT("Browse XML file"));
+        TestEqual(TEXT("Browse requests one XML chooser"),PickerRequests,1);
+        TestTrue(TEXT("Chooser starts without a typed path"),PickerInitialPath.IsEmpty());
+        TestTrue(TEXT("An open chooser disables another Browse request"),ACEWaypointFilePicker::IsOpen()&&!IsControlEnabled(Panel,Browse));
+        TestFalse(TEXT("Concurrent chooser requests are rejected"),ACEWaypointFilePicker::Open(Atlas,[](const FString&,const FString&,bool){}));
+        if(!TestTrue(TEXT("XML chooser supplies an asynchronous completion"),bool(PickerComplete)))return false;
+        CompletePicker(Atlas,FString(),false);
+        TestEqual(TEXT("Selected XML populates the editable path"),PathBox->GetText().ToString(),Atlas);
+        TestTrue(TEXT("Selecting an XML waits for the explicit Import button"),BundledUnchanged()
+            &&FindControl(Panel,TEXT("Waypoint.AtlasPath"))==PathBox&&!FindControl(Panel,TEXT("Waypoint.AtlasResults")).IsValid());
+        TestTrue(TEXT("Browse is available again after choosing a file"),!ACEWaypointFilePicker::IsOpen()&&IsControlEnabled(Panel,Browse));
+        Click(TEXT("Browse XML file"));
+        TestEqual(TEXT("The existing path seeds the next chooser"),PickerInitialPath,Atlas);
+        if(!TestTrue(TEXT("Picker failure callback is available"),bool(PickerComplete)))return false;
+        CompletePicker(FString(),TEXT("Could not open the XML chooser"),false);
+        auto PickerStatus=StaticCastSharedPtr<STextBlock>(FindControl(Panel,TEXT("Waypoint.ImportStatus")));
+        if(!TestTrue(TEXT("Picker errors are visible without losing the typed path"),PickerStatus
+            &&PickerStatus->GetText().ToString().Contains(TEXT("Could not open the XML chooser"))&&PathBox->GetText().ToString()==Atlas))return false;
+        const FString BeforeCancel=PickerStatus->GetText().ToString();
+        Click(TEXT("Browse XML file"));
+        if(!TestTrue(TEXT("Picker cancellation callback is available"),bool(PickerComplete)))return false;
+        CompletePicker(FString(),FString(),true);
+        TestTrue(TEXT("Cancelling the XML chooser preserves path, feedback and imported data"),PathBox->GetText().ToString()==Atlas
+            &&PickerStatus->GetText().ToString()==BeforeCancel&&BundledUnchanged());
+        Click(TEXT("Browse XML file"));
+        if(!TestTrue(TEXT("Typed filename validation callback is available"),bool(PickerComplete)))return false;
+        CompletePicker(Root/TEXT("not an atlas.txt"),FString(),false);
+        TestTrue(TEXT("A typed non-XML filename cannot bypass the chooser filter"),PathBox->GetText().ToString()==Atlas
+            &&PickerStatus->GetText().ToString().Contains(TEXT("Choose a GoArrow or CoD XML file"))&&BundledUnchanged());
+        Click(TEXT("Browse XML file"));
+        if(!TestTrue(TEXT("Uppercase XML filename callback is available"),bool(PickerComplete)))return false;
+        const FString UppercaseAtlas=Root/TEXT("Locations.XML");
+        CompletePicker(UppercaseAtlas,FString(),false);
+        TestEqual(TEXT("XML selection accepts case-insensitive extensions"),PathBox->GetText().ToString(),UppercaseAtlas);
+        TestTrue(TEXT("Choosing XML still leaves import under user control"),BundledUnchanged()
+            &&PickerStatus->GetText().ToString().Contains(TEXT("Import locations")));
+        Click(TEXT("Search locations"));
+        auto DefaultResults=StaticCastSharedPtr<SListView<TSharedPtr<FACEWaypointLandmark>>>(FindControl(Panel,TEXT("Waypoint.AtlasResults")));
+        auto DefaultSearch=StaticCastSharedPtr<SEditableTextBox>(FindControl(Panel,TEXT("Waypoint.AtlasSearch")));
+        if(!TestTrue(TEXT("Search lists the included atlas before import"),DefaultSearch&&DefaultResults&&DefaultResults->GetItems().Num()==Bundled.Num()))return false;
+        DefaultSearch->SetText(FText::FromString(TEXT("Arwic")));
+        if(!TestTrue(TEXT("Bundled atlas search filters by town"),DefaultResults->GetItems().Num()>0&&DefaultResults->GetItems().Num()<Bundled.Num()))return false;
+        Click(TEXT("Back"));
+        PathBox=StaticCastSharedPtr<SEditableTextBox>(FindControl(Panel,TEXT("Waypoint.AtlasPath")));
+        if(!TestTrue(TEXT("Back from the bundled atlas preserves the chosen XML path"),PathBox&&PathBox->GetText().ToString()==UppercaseAtlas))return false;
+        PathBox->SetText(FText::FromString(FString::Printf(TEXT("  \"%s\"  "),*Atlas)));
+        Click(TEXT("Import locations"));
+        auto Status=StaticCastSharedPtr<STextBlock>(FindControl(Panel,TEXT("Waypoint.AtlasStatus")));
+        if(!TestTrue(TEXT("Quoted path opens the atlas and displays import count"),Status&&Status->GetText().ToString().Contains(TEXT("Imported 3 locations"))))return false;
+        auto Search=StaticCastSharedPtr<SEditableTextBox>(FindControl(Panel,TEXT("Waypoint.AtlasSearch")));
+        auto Results=StaticCastSharedPtr<SListView<TSharedPtr<FACEWaypointLandmark>>>(FindControl(Panel,TEXT("Waypoint.AtlasResults")));
+        if(!TestTrue(TEXT("Atlas picker available"),Search&&Results))return false;
+        Search->SetText(FText::FromString(TEXT("  vIlLaGe  ")));
+        if(!TestEqual(TEXT("Search trims and matches imported names without case sensitivity"),Results->GetItems().Num(),1))return false;
+        Search->SetText(FText::FromString(TEXT("no such destination")));
+        TestTrue(TEXT("No matching imported location leaves a clear empty list"),Results->GetItems().IsEmpty());
+        Search->SetText(FText::FromString(TEXT("tOwN")));
+        if(!TestEqual(TEXT("Search by type returns the destination"),Results->GetItems().Num(),1))return false;
+        Results->SetSelection(Results->GetItems()[0]);Click(TEXT("Point arrow"));
+        TestTrue(TEXT("Point arrow uses selected destination"),H->GetWaypoint(Destination,Dungeon)&&Destination==FVector2D(56,0));
+        auto Session=GI->GetSubsystem<UACEClientSubsystem>()->GetSession();
+        const auto Previous=Session->GetPlayerPosition();ON_SCOPE_EXIT{Session->SetLocalPosition(Previous);};
+        FACEPosition Origin;Origin.CellId=0x7f7f0001;Origin.Location=FVector(84,84,0);Session->SetLocalPosition(Origin);
+        Click(TEXT("Find route"));
+        const double Timeout=FPlatformTime::Seconds()+5;
+        while(H->WaypointItinerary.IsEmpty()&&FPlatformTime::Seconds()<Timeout)
+        {FTaskGraphInterface::Get().ProcessThreadUntilIdle(ENamedThreads::GameThread);FPlatformProcess::Sleep(.001f);}
+        TestEqual(TEXT("Directions include one transport and the destination"),H->WaypointItinerary.Num(),2);
+        TestTrue(TEXT("Arrow targets usable entrance and ignores disabled shortcut"),H->GetWaypoint(Destination,Dungeon)&&Destination==FVector2D(1,0));
+        Click(TEXT("Back"));Click(TEXT("Search locations"));
+        Click(TEXT("2. Reach Test village at 0.00N, 56.00E"));
+        TestTrue(TEXT("Reopened route can point to the final leg"),H->GetWaypoint(Destination,Dungeon)&&Destination==FVector2D(56,0));
+        TestFalse(TEXT("Choosing atlas destinations and route legs keeps the floating arrow hidden"),H->WaypointOption(TEXT("arrow")));
+        Click(TEXT("Back"));
+        const FString InvalidAtlas=Root/TEXT("invalid atlas.xml");
+        FFileHelper::SaveStringToFile(TEXT("<locations><loc name=\"Invalid\" NS=\"NaN\" EW=\"3\" /></locations>"),*InvalidAtlas);
+        PathBox->SetText(FText::FromString(InvalidAtlas));Click(TEXT("Import locations"));
+        auto ImportStatus=StaticCastSharedPtr<STextBlock>(FindControl(Panel,TEXT("Waypoint.ImportStatus")));
+        TestTrue(TEXT("Failed import stays in settings and displays its error"),ImportStatus&&!ImportStatus->GetText().IsEmpty()
+            &&FindControl(Panel,TEXT("Waypoint.AtlasPath")).IsValid()&&!FindControl(Panel,TEXT("Waypoint.AtlasResults")).IsValid());
+        TestEqual(TEXT("Failed import preserves the successful atlas"),H->GetWaypointLocations().Num(),3);
+        Click(TEXT("Search locations"));
+        auto PreservedResults=StaticCastSharedPtr<SListView<TSharedPtr<FACEWaypointLandmark>>>(FindControl(Panel,TEXT("Waypoint.AtlasResults")));
+        if(!TestTrue(TEXT("Search locations remains enabled after failure and opens the preserved atlas"),PreservedResults&&PreservedResults->GetItems().Num()==3))return false;
+        Click(TEXT("Back"));
+        TestTrue(TEXT("Back preserves the failed file path for correction"),PathBox->GetText().ToString()==InvalidAtlas
+            &&FindControl(Panel,TEXT("Waypoint.AtlasPath"))==PathBox);
+        Click(TEXT("Open map"));
+        auto MapFilter=StaticCastSharedPtr<SEditableTextBox>(FindControl(Panel,TEXT("Waypoint.MapFilter")));
+        if(!TestTrue(TEXT("Full map exposes imported search beside its marker filter"),MapFilter&&FindControl(Panel,TEXT("Waypoint.SearchLocations"))))return false;
+        MapFilter->SetText(FText::FromString(TEXT("portal")));
+        Click(TEXT("Search locations"));
+        auto MapResults=StaticCastSharedPtr<SListView<TSharedPtr<FACEWaypointLandmark>>>(FindControl(Panel,TEXT("Waypoint.AtlasResults")));
+        auto MapSearch=StaticCastSharedPtr<SEditableTextBox>(FindControl(Panel,TEXT("Waypoint.AtlasSearch")));
+        if(!TestTrue(TEXT("Map search lists the imported atlas independently of the map filter"),MapResults&&MapSearch&&MapResults->GetItems().Num()==3))return false;
+        MapSearch->SetText(FText::FromString(TEXT("village")));
+        if(!TestEqual(TEXT("Map search finds the named destination"),MapResults->GetItems().Num(),1))return false;
+        H->ClearWaypoint();
+        MapResults->Private_OnItemDoubleClicked(MapResults->GetItems()[0]);
+        TestTrue(TEXT("Double-click imported result sets its exact coordinates"),H->GetWaypoint(Destination,Dungeon)&&Destination==FVector2D(56,0));
+        Click(TEXT("Back"));
+        TestTrue(TEXT("Back from imported search preserves the original map filter and view"),FindControl(Panel,TEXT("Waypoint.MapFilter"))==MapFilter
+            &&MapFilter->GetText().ToString()==TEXT("portal"));
+    }
+    H->bWaypointLocationsLoaded=false;
+    TestEqual(TEXT("Imported locations reload from disk"),H->GetWaypointLocations().Num(),3);
     FFileHelper::SaveStringToFile(TEXT("<locations><loc name=\"Invalid\" NS=\"NaN\" EW=\"3\" /></locations>"),*Atlas);
     TestFalse(TEXT("Invalid atlas rejected"),H->ImportWaypointLocations(Atlas));
-    TestEqual(TEXT("Rejected import preserves atlas"),H->GetWaypointLocations().Num(),1);
+    TestEqual(TEXT("Rejected import preserves atlas"),H->GetWaypointLocations().Num(),3);
+#if PLATFORM_WINDOWS
+    {
+        // Windows refuses replacing a read-only destination. The new XML is
+        // valid, so this reaches save/replace failure rather than parse rejection.
+        const FString SavedAtlas=H->UserDirectory()/TEXT("Waypoint/locations.json"),Replacement=Root/TEXT("replacement atlas.xml");
+        FString Before,After;
+        if(!TestTrue(TEXT("Save-failure fixture has a previously saved atlas"),FFileHelper::LoadFileToString(Before,*SavedAtlas)))return false;
+        const TArray<FACEWaypointLandmark> Cached=H->GetWaypointLocations();
+        const auto Revision=H->WaypointLocationsRevision;
+        const bool Routing=H->bWaypointAtlasHasRoutingData;
+        TArray<FString> BeforeTemps,AfterTemps;
+        IFileManager::Get().FindFiles(BeforeTemps,*(SavedAtlas+TEXT(".*.tmp")),true,false);BeforeTemps.Sort();
+        if(!TestTrue(TEXT("Valid replacement XML is written"),FFileHelper::SaveStringToFile(TEXT("<locations><loc name=\"Replacement town\" type=\"Town\" NS=\"1\" EW=\"2\" /></locations>"),*Replacement)))return false;
+        auto& Physical=FPlatformFileManager::Get().GetPlatformPhysical();
+        if(!TestTrue(TEXT("Saved atlas can be made read-only for replace failure"),Physical.SetReadOnly(*SavedAtlas,true)))return false;
+        ON_SCOPE_EXIT{Physical.SetReadOnly(*SavedAtlas,false);};
+        TestFalse(TEXT("Import fails when the saved atlas cannot be replaced"),H->ImportWaypointLocations(Replacement));
+        TestTrue(TEXT("Replace failure reports that existing locations were preserved"),H->Notice.Contains(TEXT("preserved")));
+        TestEqual(TEXT("Replace failure does not publish a new atlas revision"),H->WaypointLocationsRevision,Revision);
+        TestTrue(TEXT("Replace failure preserves every cached location and routing flag"),H->bWaypointLocationsLoaded
+            &&H->bWaypointAtlasHasRoutingData==Routing&&SameWaypointLocations(Cached,H->GetWaypointLocations()));
+        TestTrue(TEXT("Read-only saved atlas remains readable after failed replacement"),FFileHelper::LoadFileToString(After,*SavedAtlas));
+        TestEqual(TEXT("Replace failure leaves the saved atlas byte-for-byte unchanged"),After,Before);
+        IFileManager::Get().FindFiles(AfterTemps,*(SavedAtlas+TEXT(".*.tmp")),true,false);AfterTemps.Sort();
+        TestTrue(TEXT("Replace failure cleans up its unique temporary atlas"),AfterTemps==BeforeTemps);
+        H->bWaypointLocationsLoaded=false;
+        TestTrue(TEXT("Replace failure preserves every saved location after cache clear"),SameWaypointLocations(Cached,H->GetWaypointLocations()));
+    }
+    {
+        const FString SavedRoot=H->StorageRoot,SavedNotice=H->Notice;
+        const auto SavedLocations=H->WaypointLocations;
+        const auto SavedItinerary=H->WaypointItinerary;
+        const auto SavedRevision=H->WaypointLocationsRevision;
+        const bool SavedLoaded=H->bWaypointLocationsLoaded,SavedRouting=H->bWaypointAtlasHasRoutingData;
+        ON_SCOPE_EXIT
+        {
+            H->StorageRoot=SavedRoot;H->Notice=SavedNotice;H->WaypointLocations=SavedLocations;
+            H->SetWaypointItinerary(SavedItinerary);H->WaypointLocationsRevision=SavedRevision;
+            H->bWaypointLocationsLoaded=SavedLoaded;H->bWaypointAtlasHasRoutingData=SavedRouting;
+        };
+        FString LongRoot=FPaths::ConvertRelativePathToFull(Root/TEXT("long-atlas-root"));
+        while(LongRoot.Len()<=300)LongRoot/=TEXT("nested-atlas-storage-for-windows-long-path-validation");
+        H->StorageRoot=LongRoot;H->bWaypointLocationsLoaded=false;H->WaypointLocations.Reset();H->bWaypointAtlasHasRoutingData=false;
+        const FString LongFile=LongRoot/TEXT("Waypoint/locations.json"),Source=Root/TEXT("long-path-source.xml");
+        TestTrue(TEXT("Long-path storage fixture exceeds the Windows legacy path limit"),LongRoot.Len()>260);
+        TestFalse(TEXT("Long-path atlas initially does not exist"),IFileManager::Get().FileExists(*LongFile));
+        const TCHAR* Imports[]={
+            TEXT("<locations><loc name=\"Long path portal\" type=\"Portal\" NS=\"1\" EW=\"2\" exitNS=\"3\" exitEW=\"4\"/><loc name=\"Long path town\" type=\"Town\" NS=\"3\" EW=\"4\"/></locations>"),
+            TEXT("<locations><loc name=\"Replacement long path town\" type=\"Town\" NS=\"5\" EW=\"6\"/></locations>")};
+        for(int32 Pass=0;Pass<2;++Pass)
+        {
+            if(!TestTrue(TEXT("Long-path source XML is written at the short source path"),FFileHelper::SaveStringToFile(Imports[Pass],*Source)))return false;
+            const bool Imported=H->ImportWaypointLocations(Source);
+            if(!TestTrue(*FString::Printf(TEXT("Long-path atlas %s succeeds: %s"),Pass?TEXT("replacement"):TEXT("first creation"),*H->Notice),Imported))return false;
+            const TArray<FACEWaypointLandmark> Cached=H->GetWaypointLocations();
+            TestEqual(TEXT("Long-path atlas contains only the current import"),Cached.Num(),Pass?1:2);
+            TestTrue(TEXT("Long-path atlas is saved on disk"),IFileManager::Get().FileExists(*LongFile));
+            H->bWaypointLocationsLoaded=false;
+            TestTrue(TEXT("Long-path atlas reload preserves every name, type, coordinate and exit"),SameWaypointLocations(Cached,H->GetWaypointLocations()));
+            TestTrue(TEXT("Long-path reload preserves routing metadata"),H->bWaypointAtlasHasRoutingData);
+            TArray<FString> Temps;IFileManager::Get().FindFiles(Temps,*(LongFile+TEXT(".*.tmp")),true,false);
+            TestTrue(TEXT("Long-path import leaves no staging files"),Temps.IsEmpty());
+        }
+    }
+#endif
     FString AtlasFixture;
     if(FParse::Value(FCommandLine::Get(),TEXT("WaypointAtlas="),AtlasFixture))
     {
         TestTrue(*H->Notice,H->ImportWaypointLocations(AtlasFixture));
-        AddInfo(FString::Printf(TEXT("GoArrow atlas imported: %d locations"),H->GetWaypointLocations().Num()));
+        TArray<FACEWaypointLandmark> Links;
+        const auto& Places=H->GetWaypointLocations();
+        for(const auto& Place:Places)if(Place.TravelExit)Links.Add(Place);
+        AddInfo(FString::Printf(TEXT("GoArrow atlas imported: %d locations, %d eligible transports"),Places.Num(),Links.Num()));
+        auto Town=[&](const TCHAR* Name){return Places.FindByPredicate([&](const auto& P){return P.Name==Name&&P.Type==TEXT("Town");});};
+        const auto* From=Town(TEXT("Holtburg"));const auto* To=Town(TEXT("Ayan Baqur"));
+        if(From&&To)
+        {
+            auto Trip=ACEWaypointAtlas::FindRoute(From->Coordinates,*To,Links,ACEWaypointAtlas::MapRegions(),[]{return false;});
+            TestTrue(TEXT("Real atlas route between distant towns uses a transport"),Trip.Num()>1&&Trip.Last().Name==To->Name);
+            for(const auto& Step:Trip)AddInfo(TEXT("Holtburg to Ayan Baqur: ")+Step.Name);
+        }
+    }
+    FString AtlasDirectory;
+    if(FParse::Value(FCommandLine::Get(),TEXT("WaypointAtlasDirectory="),AtlasDirectory))
+    {
+        TArray<FString> Files;IFileManager::Get().FindFiles(Files,*(AtlasDirectory/TEXT("*.xml")),true,false);Files.Sort();
+        if(!TestTrue(TEXT("Atlas directory contains XML fixtures"),!Files.IsEmpty()))return false;
+        TArray<FACEWaypointLandmark> LastLocations;
+        for(const auto& File:Files)
+        {
+            const bool Imported=H->ImportWaypointLocations(AtlasDirectory/File);
+            if(!TestTrue(*FString::Printf(TEXT("Host imports %s: %s"),*File,*H->Notice),Imported))return false;
+            LastLocations=H->GetWaypointLocations();
+            if(!TestTrue(*FString::Printf(TEXT("%s has usable locations"),*File),!LastLocations.IsEmpty()))return false;
+            H->bWaypointLocationsLoaded=false;
+            if(!TestTrue(*FString::Printf(TEXT("%s saves and reloads every name, type, coordinate and travel exit"),*File),SameWaypointLocations(LastLocations,H->GetWaypointLocations())))return false;
+            TestTrue(TEXT("Reloaded atlas retains routing metadata"),H->bWaypointAtlasHasRoutingData);
+
+            auto Panel=H->MakeWaypointPanel();
+            auto Browse=StaticCastSharedPtr<SButton>(FindControl(Panel,TEXT("Search locations")));
+            if(!TestTrue(*FString::Printf(TEXT("Browse is enabled for %s"),*File),Browse&&IsControlEnabled(Panel,Browse)))return false;
+            Browse->SimulateClick();
+            auto Search=StaticCastSharedPtr<SEditableTextBox>(FindControl(Panel,TEXT("Waypoint.AtlasSearch")));
+            auto Results=StaticCastSharedPtr<SListView<TSharedPtr<FACEWaypointLandmark>>>(FindControl(Panel,TEXT("Waypoint.AtlasResults")));
+            if(!TestTrue(TEXT("Imported directory fixture opens the atlas browser"),Search&&Results))return false;
+            TestEqual(*FString::Printf(TEXT("Browse exposes all %s locations"),*File),Results->GetItems().Num(),LastLocations.Num());
+            for(const TCHAR* Filter:{TEXT("Arwic"),TEXT("Town")})
+            {
+                int32 Expected=0;
+                for(const auto& Place:LastLocations)if(Place.Name.Contains(Filter)||Place.Type.Contains(Filter))++Expected;
+                Search->SetText(FText::FromString(Filter));
+                TestTrue(*FString::Printf(TEXT("%s contains %s results"),*File,Filter),Expected>0);
+                TestEqual(*FString::Printf(TEXT("Browse %s filter preserves all matching %s records"),Filter,*File),Results->GetItems().Num(),Expected);
+                for(const auto& Place:Results->GetItems())
+                    if(!Place||(!Place->Name.Contains(Filter)&&!Place->Type.Contains(Filter)))
+                    {AddError(FString::Printf(TEXT("Browse returned an unrelated %s record for %s"),*File,Filter));break;}
+            }
+            auto Back=StaticCastSharedPtr<SButton>(FindControl(Panel,TEXT("Back")));
+            if(!TestTrue(TEXT("Directory fixture browser keeps Back enabled"),Back&&IsControlEnabled(Panel,Back)))return false;
+            Back->SimulateClick();TestTrue(TEXT("Back restores atlas import controls"),FindControl(Panel,TEXT("Waypoint.AtlasPath")).IsValid());
+            AddInfo(FString::Printf(TEXT("Host atlas roundtrip and Search locations: %s (%d locations)"),*File,LastLocations.Num()));
+        }
+        const FString SavedAtlas=H->UserDirectory()/TEXT("Waypoint/locations.json"),BadAtlas=Root/TEXT("directory-invalid-atlas.xml");
+        FString Before,After;
+        TestTrue(TEXT("Last directory atlas exists on disk"),FFileHelper::LoadFileToString(Before,*SavedAtlas));
+        FFileHelper::SaveStringToFile(TEXT("<locations><loc name=\"Invalid\" NS=\"NaN\" EW=\"3\" /></locations>"),*BadAtlas);
+        TestFalse(TEXT("Bad import after directory fixtures is rejected"),H->ImportWaypointLocations(BadAtlas));
+        TestTrue(TEXT("Rejected directory import leaves every cached location unchanged"),SameWaypointLocations(LastLocations,H->GetWaypointLocations()));
+        TestTrue(TEXT("Last directory atlas remains readable"),FFileHelper::LoadFileToString(After,*SavedAtlas));
+        TestEqual(TEXT("Rejected directory import leaves saved JSON unchanged"),After,Before);
+        H->bWaypointLocationsLoaded=false;
+        TestTrue(TEXT("Rejected directory import preserves every saved location on reload"),SameWaypointLocations(LastLocations,H->GetWaypointLocations()));
     }
 
     TestTrue(TEXT("Independent loot editor is discovered"),H->Find(TEXT("looteditor")).IsValid());
@@ -598,6 +993,19 @@ bool FACEPluginHostTest::RunTest(const FString&)
         TestEqual(TEXT("Arrow position restores from disk after logout"),RelogDock->Windows[TEXT("waypoint.arrow")].Position,FVector2D(2080,830));
         TestEqual(TEXT("Pinned map position restores from disk after logout"),RelogDock->Windows[TEXT("waypoint.dungeon")].Position,FVector2D(1780,730));
         TestEqual(TEXT("Pinned map size restores from disk after logout"),RelogDock->Windows[TEXT("waypoint.dungeon")].Size,FVector2D(340,350));
+        const FString ArrowId=TEXT("waypoint.arrow");
+        const auto ArrowWidget=RelogDock->Windows[ArrowId].Widget;
+        const auto Geometry=FGeometry::MakeRoot(FVector2D(1920,1080),FSlateLayoutTransform());
+        auto Frame=[&]{RelogDock->Tick(Geometry,1,.016f);RelogDock->SlatePrepass(1.f);};
+        H->SetWaypointOption(TEXT("arrow"),false);
+        Ui->SetQuickShowUi(true);Frame();
+        TestTrue(TEXT("Desktop frame and quick-show respect the hidden arrow before the next dock refresh"),ArrowWidget->GetVisibility()==EVisibility::Collapsed);
+        RelogDock->Refresh();
+        TestFalse(TEXT("Refreshing the dock closes a hidden arrow"),RelogDock->IsOpen(ArrowId));
+        H->SetWaypointOption(TEXT("arrow"),true);RelogDock->Refresh();Frame();
+        TestTrue(TEXT("Re-enabled arrow is movable during quick-show"),ArrowWidget->GetVisibility()==EVisibility::Visible);
+        Ui->SetQuickShowUi(false);Frame();
+        TestTrue(TEXT("Reopened arrow stays click-through with UI locked"),ArrowWidget->GetVisibility()==EVisibility::HitTestInvisible);
         // Restore the compact fixture for the existing panel render checks.
         H->SavePluginWindowPosition(TEXT("waypoint.arrow"),FVector2D(350,20));
         H->SavePluginWindowPosition(TEXT("waypoint.dungeon"),FVector2D(800,100));
@@ -605,6 +1013,94 @@ bool FACEPluginHostTest::RunTest(const FString&)
     }
     auto Second=MakeShared<FACEClientPlugin>();Second->Id=TEXT("monitor");Second->Name=TEXT("Example Monitor");Second->Enabled=true;
     Second->Manifest=Json(TEXT("{\"short_name\":\"MON\"}"));Second->Profile=MakeShared<FJsonObject>();H->Plugins.Add(Second);
+    {
+        // Manager Open is idempotent, unlike the launcher's intentional toggle.
+        // Exercise both entry points into the same full-size Waypoint window.
+        FString OriginalSettings;FJsonSerializer::Serialize(H->Settings.ToSharedRef(),TJsonWriterFactory<>::Create(&OriginalSettings));
+        const auto OriginalDock=H->DesktopDock,OriginalManager=H->DesktopPanel;
+        const bool OriginalMinimized=H->WaypointOption(TEXT("map_minimized"),false);
+        ON_SCOPE_EXIT{H->DesktopDock=OriginalDock;H->DesktopPanel=OriginalManager;H->Settings=Json(*OriginalSettings);H->SaveSettings();H->SetWaypointOption(TEXT("map_minimized"),OriginalMinimized);Ui->SetUiLocked(true);};
+        Ui->SetUiLocked(false);
+        for(const FString& First:{FString(TEXT("waypoint")),FString(TEXT("waypoint.map"))})
+        {
+            H->Settings=Json(*OriginalSettings);
+            H->SavePluginWindowVisibility(TEXT("waypoint"),false);H->SavePluginWindowVisibility(TEXT("waypoint.map"),false);
+            const FString Alias=First==TEXT("waypoint")?TEXT("waypoint.map"):TEXT("waypoint");
+            auto TestDock=SNew(SACEPluginDesktop).Host(H);H->DesktopDock=TestDock;
+            TestDock->Tick(FGeometry::MakeRoot(FVector2D(1920,1080),FSlateLayoutTransform()),1,.016f);
+            if(!TestTrue(TEXT("Explicit Open creates the requested Waypoint view"),TestDock->Open(First)))return false;
+            auto* Initial=TestDock->Windows.Find(First);
+            if(!TestNotNull(TEXT("The first request owns the full-size frame"),Initial))return false;
+            const auto OriginalWidget=Initial->Widget;
+            auto Editor=StaticCastSharedPtr<SEditableTextBox>(FindControl(OriginalWidget.ToSharedRef(),TEXT("SACEPluginEditableTextBox")));
+            if(!TestTrue(TEXT("Waypoint retains an editable navigation control"),Editor.IsValid()))return false;
+            Editor->SetText(FText::FromString(TEXT("Uncommitted Arwic destination")));
+            const bool InitiallySettings=FindControl(OriginalWidget.ToSharedRef(),TEXT("Waypoint.AtlasPath")).IsValid();
+            TestEqual(TEXT("The first alias selects its intended initial view"),InitiallySettings,First==TEXT("waypoint"));
+            H->SetPluginWindowPinned(First,false);
+            TestDock->Move(First,FVector2D(35,45),false);TestDock->Resize(First,FVector2D(-100,-80),false);
+            const FVector2D Position=TestDock->Windows[First].Position,WindowSize=TestDock->Windows[First].Size;
+            const float InitialOrder=TestDock->Windows[First].Slot->GetZOrder();
+            TestTrue(TEXT("Another plugin can cover the existing Waypoint window"),TestDock->Open(TEXT("monitor")));
+            const auto MonitorWidget=TestDock->Windows[TEXT("monitor")].Widget;
+            const int32 WindowCount=TestDock->Windows.Num();
+            for(int32 Repeat=0;Repeat<2;++Repeat)
+            {
+                TestTrue(TEXT("Generic plugin Open succeeds repeatedly"),TestDock->Open(TEXT("monitor")));
+                TestTrue(TEXT("Generic plugin Open retains one visible widget"),TestDock->IsOpen(TEXT("monitor"))&&TestDock->Windows[TEXT("monitor")].Widget==MonitorWidget&&TestDock->Windows.Num()==WindowCount);
+            }
+            TestDock->Toggle(TEXT("monitor"));TestFalse(TEXT("Generic launcher toggle still hides the plugin"),TestDock->IsOpen(TEXT("monitor")));
+            TestTrue(TEXT("Generic explicit Open restores the hidden widget"),TestDock->Open(TEXT("monitor"))&&TestDock->Windows[TEXT("monitor")].Widget==MonitorWidget);
+            const float OtherOrder=TestDock->Windows[TEXT("monitor")].Slot->GetZOrder();
+            H->SetPluginWindowPinned(First,true);
+            H->SetWaypointOption(TEXT("map_minimized"),true);
+            for(const FString& Requested:{First,Alias,First})
+            {
+                TestTrue(TEXT("Repeated Open succeeds without toggling the plugin closed"),TestDock->Open(Requested));
+                TestTrue(TEXT("Both Waypoint aliases report the same visible window"),TestDock->IsOpen(First)&&TestDock->IsOpen(Alias));
+                TestTrue(TEXT("Repeated and aliased Open retain the exact widget"),TestDock->Windows[First].Widget==OriginalWidget&&!TestDock->Windows.Contains(Alias));
+                TestEqual(TEXT("Repeated Open retains an uncommitted text edit"),Editor->GetText().ToString(),FString(TEXT("Uncommitted Arwic destination")));
+                TestEqual(TEXT("Repeated Open preserves the selected settings or map view"),FindControl(OriginalWidget.ToSharedRef(),TEXT("Waypoint.AtlasPath")).IsValid(),InitiallySettings);
+                TestEqual(TEXT("Repeated Open preserves frame position"),TestDock->Windows[First].Position,Position);
+                TestEqual(TEXT("Repeated Open preserves frame size"),TestDock->Windows[First].Size,WindowSize);
+                TestTrue(TEXT("Repeated Open preserves the frame pin"),H->IsPluginWindowPinned(First));
+                TestTrue(TEXT("Repeated Open preserves the independent minimap's minimized state"),H->WaypointOption(TEXT("map_minimized")));
+                TestTrue(TEXT("Opening an existing tool raises it above intervening windows"),TestDock->Windows[First].Slot->GetZOrder()>OtherOrder&&TestDock->Windows[First].Slot->GetZOrder()>InitialOrder);
+            }
+            if(FApp::CanEverRender())
+            {
+                FWidgetRenderer Renderer(false,true);const FVector2D RenderSize(1920,1080);
+                auto* Target=FWidgetRenderer::CreateTargetFor(RenderSize,TF_Bilinear,true);
+                for(int32 Pass=0;Pass<2;++Pass){Renderer.DrawWidget(Target,TestDock,RenderSize,.016f);FlushRenderingCommands();}
+                const auto& Geometry=OriginalWidget->GetCachedGeometry();
+                const FVector2D Inside=Geometry.LocalToAbsolute(Geometry.GetLocalSize()*.5);
+                TestTrue(TEXT("Both aliases protect input over the same rendered frame"),TestDock->ContainsPoint(First,Inside)&&TestDock->ContainsPoint(Alias,Inside));
+                TestFalse(TEXT("Aliases do not consume input outside the frame"),TestDock->ContainsPoint(Alias,Geometry.LocalToAbsolute(FVector2D(-10,-10))));
+                TestDock->Toggle(Alias);
+                TestFalse(TEXT("Hidden aliases no longer protect their old bounds"),TestDock->ContainsPoint(First,Inside)||TestDock->ContainsPoint(Alias,Inside));
+                TestDock->Open(First);Target->ReleaseResource();
+            }
+            TestDock->Toggle(Alias);
+            TestFalse(TEXT("Launcher toggle closes the shared aliased window"),TestDock->IsOpen(First)||TestDock->IsOpen(Alias));
+            TestTrue(TEXT("Explicit Open reopens a hidden aliased window"),TestDock->Open(Alias));
+            TestTrue(TEXT("Hidden reopen keeps the widget, draft and pin"),TestDock->Windows[First].Widget==OriginalWidget&&Editor->GetText().ToString()==TEXT("Uncommitted Arwic destination")&&H->IsPluginWindowPinned(First));
+            TestEqual(TEXT("Hidden reopen preserves size"),TestDock->Windows[First].Size,WindowSize);
+            TestEqual(TEXT("Hidden reopen preserves position"),TestDock->Windows[First].Position,Position);
+            TestTrue(TEXT("Opening tools never manufactures a manager window"),H->DesktopPanel==OriginalManager);
+            TestDock->SaveOverlayLayout();
+            FString Saved;TestTrue(TEXT("Shared window preferences save to disk"),FFileHelper::LoadFileToString(Saved,*(Root/TEXT("settings.json"))));
+            H->Settings=Json(*Saved);auto Reloaded=SNew(SACEPluginDesktop).Host(H);
+            TestTrue(TEXT("Reload restores one full-size frame accessible through both aliases"),Reloaded->IsOpen(First)&&Reloaded->IsOpen(Alias)&&Reloaded->Windows.Contains(First)&&!Reloaded->Windows.Contains(Alias));
+            if(const auto* Restored=Reloaded->Windows.Find(First))
+            {
+                TestEqual(TEXT("Aliased frame reload restores position"),Restored->Position,Position);
+                TestEqual(TEXT("Aliased frame reload restores size"),Restored->Size,WindowSize);
+                TestEqual(TEXT("Aliased frame reload restores the initial view"),FindControl(Restored->Widget.ToSharedRef(),TEXT("Waypoint.AtlasPath")).IsValid(),InitiallySettings);
+            }
+            TestTrue(TEXT("Aliased frame pin survives disk reload"),H->IsPluginWindowPinned(First));
+            Reloaded->Toggle(Alias);TestFalse(TEXT("Restored aliases still toggle a single frame"),Reloaded->IsOpen(First)||Reloaded->IsOpen(Alias));
+        }
+    }
     auto Dock=SNew(SACEPluginDesktop).Host(H);H->DesktopDock=Dock;
     TestTrue(TEXT("Pinned map reopens with desktop dock"),Dock->IsOpen(TEXT("waypoint.dungeon")));
     TestEqual(TEXT("Pinned map restores its size"),Dock->Windows[TEXT("waypoint.dungeon")].Size,FVector2D(300,300));
@@ -1034,7 +1530,34 @@ bool FACEPluginHostTest::RunTest(const FString&)
             Pixels.Reset();WaypointTarget->GameThread_GetRenderTargetResource()->ReadPixels(Pixels,ReadFlags);
             TestEqual(TEXT("Waypoint panel renders"),Pixels.Num(),Width*760);
             Png.Reset();FImageUtils::PNGCompressImageArray(Width,760,Pixels,Png);
-            FFileHelper::SaveArrayToFile(Png,*(FPaths::ProjectSavedDir()/TEXT("Automation")/FString::Printf(TEXT("Waypoint-%s-%d.png"),Map?TEXT("Map"):TEXT("Settings"),Width)));WaypointTarget->ReleaseResource();
+            FFileHelper::SaveArrayToFile(Png,*(FPaths::ProjectSavedDir()/TEXT("Automation")/FString::Printf(TEXT("Waypoint-%s-%d.png"),Map?TEXT("Map"):TEXT("Settings"),Width)));
+            auto SearchButton=StaticCastSharedPtr<SButton>(FindControl(Widget,TEXT("Waypoint.SearchLocations")));
+            if(TestTrue(TEXT("Both rendered Waypoint views expose imported search"),SearchButton.IsValid()))
+            {
+                SearchButton->SimulateClick();
+                for(int Pass=0;Pass<3;++Pass){Renderer.DrawWidget(WaypointTarget,Widget,Size,0);FlushRenderingCommands();}
+                Pixels.Reset();WaypointTarget->GameThread_GetRenderTargetResource()->ReadPixels(Pixels,ReadFlags);
+                Png.Reset();FImageUtils::PNGCompressImageArray(Width,760,Pixels,Png);
+                FFileHelper::SaveArrayToFile(Png,*(FPaths::ProjectSavedDir()/TEXT("Automation")/FString::Printf(TEXT("Waypoint-Search-%s-%d.png"),Map?TEXT("Map"):TEXT("Settings"),Width)));
+            }
+            WaypointTarget->ReleaseResource();
+        }
+        {
+            const auto Previous=H->WaypointItinerary;ON_SCOPE_EXIT{H->SetWaypointItinerary(Previous);};
+            H->SetWaypointItinerary({
+                {FVector2D(1,0),TEXT("A portal with a long destination name"),TEXT("Portal"),FVector2D(55,0)},
+                {FVector2D(56,0),TEXT("Test village"),TEXT("Town"),{}}});
+            for(int Width:{440,280})
+            {
+                const FVector2D Size(Width,360);auto Widget=H->MakeWaypointRoutePanel();
+                auto* RouteTarget=FWidgetRenderer::CreateTargetFor(Size,TF_Bilinear,true);
+                for(int Pass=0;Pass<3;++Pass){Renderer.DrawWidget(RouteTarget,Widget,Size,0);FlushRenderingCommands();}
+                Pixels.Reset();RouteTarget->GameThread_GetRenderTargetResource()->ReadPixels(Pixels,ReadFlags);
+                TestEqual(TEXT("Detached route renders at normal and narrow widths"),Pixels.Num(),Width*360);
+                Png.Reset();FImageUtils::PNGCompressImageArray(Width,360,Pixels,Png);
+                FFileHelper::SaveArrayToFile(Png,*(FPaths::ProjectSavedDir()/TEXT("Automation")/FString::Printf(TEXT("Waypoint-Route-%d.png"),Width)));
+                RouteTarget->ReleaseResource();
+            }
         }
         for(const FString Page:{TEXT("Overview"),TEXT("Buffs"),TEXT("Buff others"),TEXT("Combat"),TEXT("Recovery"),TEXT("Route"),TEXT("Loot"),TEXT("Vendors"),TEXT("Loot editor"),TEXT("Salvage groups"),TEXT("Rules"),TEXT("Metas"),TEXT("Profiles"),TEXT("Standalone loot"),TEXT("Import")})
         for(int Width:{780,450})

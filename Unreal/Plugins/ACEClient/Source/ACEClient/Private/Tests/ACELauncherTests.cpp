@@ -124,6 +124,12 @@ bool FACELauncherWidgetTest::RunTest(const FString&)
     TStrongObjectPtr<UACELoginWidget> Owner(CreateWidget<UACELoginWidget>(GI,UACELoginWidget::StaticClass())); auto* W=Owner.Get();
     W->ProfilePath=FPaths::ProjectSavedDir()/TEXT("Automation/Launcher/Widget-")+FGuid::NewGuid().ToString()+TEXT(".dat");
     auto Slate=W->TakeWidget();
+    const auto* PluginNav=W->NavigationButtons.FindByPredicate([](const auto& Button){return Button->Action==TEXT("plugins");});
+    if(!TestTrue(TEXT("Plugin Manager shares the main navigation bar with Updates"),
+        PluginNav && (*PluginNav)->GetParent()==W->UpdateNavButton->GetParent()))return false;
+    (*PluginNav)->OnClicked.Broadcast();
+    TestEqual(TEXT("Plugin Manager opens directly from Play"),W->Pages->GetActiveWidgetIndex(),5);
+    W->RunAction(TEXT("play"));
     W->SetUseDatIntroBackdrop(true);
     TestEqual(TEXT("Launcher stays black when the intro/game world exists after logout"),W->BackdropBorder->GetBrushColor(),FLinearColor::Black);
     auto* RetailTitle=Cast<UACERetailTextBlock>(W->ServerTitle);
@@ -413,6 +419,7 @@ bool FACELauncherWidgetTest::RunTest(const FString&)
         TestTrue(TEXT("Launch fits inside headset panel without scrolling"),W->LoginButton->GetCachedGeometry().GetAbsolutePosition().Y+W->LoginButton->GetCachedGeometry().GetLocalSize().Y<900);
         Capture(TEXT("Window720p"),FIntPoint(1280,720));
         Capture(TEXT("Desktop4K"),FIntPoint(3840,2160));
+        Capture(TEXT("Desktop32x9"),FIntPoint(3840,1080));
         Capture(TEXT("Narrow"),FIntPoint(650,1000));
         Capture(TEXT("SmallWindow"),FIntPoint(800,600));
         const auto SavedAccounts=W->Profile.Accounts;

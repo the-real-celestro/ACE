@@ -224,6 +224,10 @@ void UACEWorldPresenterComponent::RefreshCellVisibility()
 			bVisible = Terrain->IsWorldObjectVisible(Occupant->GetLastAceCellId(), Bounds);
 		}
 		Actor->SetCellVisible(bVisible);
+		// Static occupants can arrive before their room mesh. Recheck lighting on
+		// admission, including held items whose own position has no cell.
+		if (bVisible && Actor->Appearance)
+			Actor->Appearance->UpdateCellLighting(bSelfAttachment ? Client->GetPlayerPosition().CellId : Occupant->GetLastAceCellId());
 		// Camera/portal culling only controls presentation. A radar or fellowship
 		// selection must survive turning away from the target's room.
 	}
@@ -1044,7 +1048,7 @@ void UACEWorldPresenterComponent::SpawnOrUpdateEntity(const FACEWorldObject& Obj
 			// Appearance rebuild resets DoorTransition — re-apply latest On/Off or held pose.
 			if (const FACEObjectMotionState* Motion = LatestMotion.Find(Object.Guid))
 			{
-				if (!bExistingActor || bSetupChanged || Revision == 0) Actor->ApplyMotionState(*Motion);
+				if (!bExistingActor || bSetupChanged || Revision == 0) Actor->RestoreMotionAfterAppearance(*Motion);
 			}
 			else if (Object.UsesOnOffMotion() && Actor->Appearance && Actor->Appearance->HasAppearance()
 				&& Object.MotionTableId != 0)
@@ -1289,7 +1293,7 @@ void UACEWorldPresenterComponent::DrainPendingDatAppearance()
 		// ApplyWorldObject resets DoorTransition — restore server On/Off resting pose.
 		if (const FACEObjectMotionState* Motion = LatestMotion.Find(Guid))
 		{
-			if (RestoreMotion) Actor->ApplyMotionState(*Motion);
+			if (RestoreMotion) Actor->RestoreMotionAfterAppearance(*Motion);
 		}
 		else if (Obj.UsesOnOffMotion() && Actor->Appearance && Obj.MotionTableId != 0)
 		{

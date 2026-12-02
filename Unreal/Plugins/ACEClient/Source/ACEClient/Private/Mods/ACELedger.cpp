@@ -206,12 +206,12 @@ namespace
                     .Text(FText::FromString(TEXT("Select item\nthen +"))).Font(FCoreStyle::GetDefaultFontStyle("Regular",10))];
                 for(int32 I=0;I<LedgerSupplies.Num();++I)
                 {
-                    auto Row=SNew(SHorizontalBox).ToolTip(FACEPluginStyle::Tooltip(FText::FromString(LedgerSupplies[I].Name+(Locked?TEXT("\nUse the game UI lock or hold Quick-show pinned windows to move and edit this HUD."):TEXT("")))));
+                    auto Row=SNew(SHorizontalBox);
                     const auto& Supply=LedgerSupplies[I];
                     auto Toggle=[H=Host,I]{if(H.IsValid())H->ToggleSupplyName(I);return FReply::Handled();};
                     Row->AddSlot().AutoWidth().VAlign(VAlign_Center)[SNew(SACEPluginButton).ContentPadding(FMargin(0)).Tag(FName(*FString::Printf(TEXT("SupplyIcon.%d"),I)))
                         .ButtonStyle(&FCoreStyle::Get().GetWidgetStyle<FButtonStyle>("NoBorder")).IsFocusable(false)
-                        .ToolTip(FACEPluginStyle::Tooltip(FText::FromString(Supply.Name+TEXT("\nClick icon or name to toggle all item names. Resize the window to move the counts."))))
+                        .ToolTip(FACEPluginStyle::Tooltip(FText::FromString(Supply.Name+TEXT("\nClick to show or hide all item names."))))
                         .OnClicked_Lambda(Toggle)[SNew(SBox).WidthOverride(22).HeightOverride(22)
                         [SNew(SScaleBox).Stretch(EStretch::ScaleToFit)[SNew(SOverlay)
                         +SOverlay::Slot()[SNew(SImage).Image(Style->ItemImage(Supply,false))]

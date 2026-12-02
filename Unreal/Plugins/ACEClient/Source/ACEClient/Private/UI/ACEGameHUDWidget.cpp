@@ -5,6 +5,7 @@
 #include "ACEHoverTooltipWidget.h"
 #include "UI/ACERetailTextBlock.h"
 #include "UI/ACERetailObjectNames.h"
+#include "UI/ACEItemDragIcon.h"
 #include "UI/ACEAppraisalFormatting.h"
 #include "ACEClientSubsystem.h"
 #include "ACEInventoryRules.h"
@@ -1840,8 +1841,7 @@ void UACEGameHUDWidget::OnQuestsClicked() { SetPanelPage(EACEHudPanelPage::Quest
 void UACEGameHUDWidget::OnOptionsClicked() { SetPanelPage(EACEHudPanelPage::Options); }
 void UACEGameHUDWidget::OnHelpClicked()
 {
-	AppendChatLine(TEXT("Help: use the toolbar icons for Character, Spellbook, Map, Inventory, and Options."), ChatSystemColor);
-	SetPanelPage(EACEHudPanelPage::Options);
+	if (auto* PC = Cast<AACEPlayerController>(GetOwningPlayer())) PC->OpenClientHelp();
 }
 
 void UACEGameHUDWidget::ShowIndicatorPanel(int32 IndicatorIndex)
@@ -2554,7 +2554,7 @@ void UACEGameHUDWidget::OnUseSelectedClicked()
 	FACEWorldObject Obj;
 	if (Client->GetWorldObject(Sel.Guid, Obj) && ACEInventoryRules::IsWorldPickupOnUse(Obj))
 	{
-		Client->SendPutItemInContainer(Sel.Guid, Client->ResolvePickupContainer(Sel.Guid, SelectedPackGuid), 0);
+		Client->SendInventoryPickup(Sel.Guid,SelectedPackGuid);
 	}
 	else
 	{
@@ -3847,7 +3847,11 @@ void UACEGameHUDWidget::UpdateDragVisual(const FVector2D& ScreenPos)
 		return;
 	}
 	FSlateBrush Brush;
-	if (UTexture2D* Tex = UiTex(static_cast<uint32>(DragIconDid)))
+	UTexture2D* Tex = DragKind == EACEDragKind::Item && Client
+		? ACEItemDragIcon::Resolve(Client->GetUIResourceResolver(), Client->GetSession().Get(), DragPayloadId, DragIconDid)
+		: nullptr;
+	if (!Tex) Tex = UiTex(static_cast<uint32>(DragIconDid));
+	if (Tex)
 	{
 		Brush.SetResourceObject(Tex);
 	}
@@ -3900,7 +3904,6 @@ void UACEGameHUDWidget::FinishDrag(const FVector2D& ScreenPos)
 {
 	const EACEDragKind Kind = DragKind;
 	const int32 Payload = DragPayloadId;
-	const int32 SourcePack = DragSourcePackGuid;
 	const bool bWasActive = bDragActive;
 	CancelDrag();
 	if (!bWasActive || Kind == EACEDragKind::None || Payload == 0 || !Client)
@@ -3928,12 +3931,28 @@ void UACEGameHUDWidget::FinishDrag(const FVector2D& ScreenPos)
 				return;
 			}
 		}
-		// Grid cell → reorder within the open pack (placement = cell index).
+		// A grid drop either merges with the item under the cursor or inserts
+		// before that slot, taking the source's original slot into account.
 		for (int32 i = 0; i < InventoryIconSlots.Num(); ++i)
 		{
 			if (WidgetContains(InventoryIconSlots[i].Get(), ScreenPos))
 			{
-				Client->SendPutItemInContainer(Payload, SelectedPackGuid != 0 ? SelectedPackGuid : SourcePack, i);
+				const int32 Container=SelectedPackGuid ? SelectedPackGuid : Client->GetPlayerGuid();
+				const int32 Target=InventoryCellGuids.IsValidIndex(i) ? InventoryCellGuids[i] : 0;
+				FACEWorldObject Source,Destination;
+				if(!Client->GetWorldObject(Payload,Source) || ACEInventoryRules::IsContainer(Source))return;
+				if(Client->GetWorldObject(Target,Destination))
+					if(const int32 Amount=Client->GetSession()->AvailableMergeAmount(Source,Destination);
+						Amount>0 && !Client->GetTradeSelfItems().Contains(Payload) && !Client->GetTradeSelfItems().Contains(Target))
+					{
+						Client->SendStackableMerge(Payload,Target,Amount);
+						Client->SelectObject(Target);
+						return;
+					}
+				TArray<int32> Slots;
+				if(const auto Session=Client->GetSession())Session->GetPackItemGuids(Container,Slots);
+				const int32 Placement=ACEInventoryRules::DropInsertionIndex(Slots,Payload,Target,true);
+				if(Placement!=INDEX_NONE)Client->SendPutItemInContainer(Payload,Container,Placement,false);
 				return;
 			}
 		}

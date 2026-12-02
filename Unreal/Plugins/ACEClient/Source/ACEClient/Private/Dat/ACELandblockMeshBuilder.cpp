@@ -1,4 +1,5 @@
 #include "Dat/ACELandblockMeshBuilder.h"
+#include "Sky/ACELegionsEnvironment.h"
 #include "Dat/ACELandSurfaceAtlas.h"
 #include "Dat/ACEDatCursor.h"
 #include "Dat/ACEDatTextureResolver.h"
@@ -49,6 +50,15 @@ namespace
 		};
 		return Colors[TerrainType & 0x1F];
 	}
+}
+
+FACELandblockMeshBuilder::FACELandblockMeshBuilder(FACEDatDatabase* InPortal, FACEDatDatabase* InCell,
+	FACEDatTextureResolver* InTextures, TSharedPtr<FACETerrainBlendCache, ESPMode::ThreadSafe> InBlendCache,
+	ACELegionsSky::FEnvironmentPtr InArtwork)
+	: Portal(InPortal), Cell(InCell), Textures(InTextures),
+	  BlendCache(InBlendCache ? InBlendCache : MakeShared<FACETerrainBlendCache, ESPMode::ThreadSafe>()),
+	  Artwork(InArtwork ? InArtwork : ACELegionsSky::ActiveEnvironment())
+{
 }
 
 bool FACELandblockMeshBuilder::EnsureHeightTable()
@@ -400,96 +410,43 @@ bool FACELandblockMeshBuilder::BuildLodSections(const FACEBuiltLandblockMesh& Fu
 	return OutSections.Num() > 0;
 }
 
+FLinearColor FACELandblockMeshBuilder::GetWaterDepthsAc(uint32 PCode)
+{
+	uint32 Types[4];
+	GetTerrainCodes(PCode, Types);
+	bool Wet[4];
+	int32 WetCount = 0;
+	for (int32 I = 0; I < 4; ++I)
+	{
+		Wet[I] = Types[I] >= 0x10 && Types[I] <= 0x14;
+		WetCount += int32(Wet[I]);
+	}
+	if (!WetCount) return FLinearColor::Transparent;
+	if (WetCount == 4) return FLinearColor(.9f,.9f,.9f,.9f);
+	return FLinearColor(Wet[0] ? .45f : .1f, Wet[1] ? .45f : .1f,
+		Wet[2] ? .45f : .1f, Wet[3] ? .45f : .1f);
+}
+
 float FACELandblockMeshBuilder::GetWaterDepthAc(const FACEBuiltLandblockMesh& Mesh, float LocalX, float LocalY)
 {
-	// Retail SurfChar[32]: 1 only for terrain types 0x10..0x14 (WaterRunning..WaterDeepSea).
-	static const uint8 SurfChar[32] = {
-		0, 0, 0, 0, 0, 0, 0, 0,
-		0, 0, 0, 0, 0, 0, 0, 0,
-		1, 1, 1, 1, 1, 0, 0, 0,
-		0, 0, 0, 0, 0, 0, 0, 0
-	};
-
 	LocalX = FMath::Clamp(LocalX, 0.f, LandblockSize - KINDA_SMALL_NUMBER);
 	LocalY = FMath::Clamp(LocalY, 0.f, LandblockSize - KINDA_SMALL_NUMBER);
-
-	const int32 CellX = FMath::Clamp(FMath::FloorToInt(LocalX / CellSize), 0, CellDim - 1);
-	const int32 CellY = FMath::Clamp(FMath::FloorToInt(LocalY / CellSize), 0, CellDim - 1);
-
-	// Prefer precomputed LandCell.WaterType (matches retail ObjCell.get_water_depth).
+	const int32 X = FMath::Min(FMath::FloorToInt(LocalX / CellSize), CellDim - 1);
+	const int32 Y = FMath::Min(FMath::FloorToInt(LocalY / CellSize), CellDim - 1);
 	if (Mesh.bHasCellWater)
 	{
-		const uint8 WT = Mesh.CellWaterType[CellX * CellDim + CellY];
-		if (WT == 0)
-		{
-			return 0.f;
-		}
-		if (WT == 2)
-		{
-			return 0.89999998f;
-		}
-		// PartiallyWater → LandblockStruct.calc_water_depth
+		const uint8 Type = Mesh.CellWaterType[X * CellDim + Y];
+		if (Type == 0) return 0.f;
+		if (Type == 2) return .9f;
 	}
-	else if (Mesh.bHasTerrain)
-	{
-		bool bCellHasWater = false;
-		bool bCellFullyFlooded = true;
-		for (int32 VX = CellX * VertexPerCell; VX <= VertexPerCell * (CellX + 1); ++VX)
-		{
-			for (int32 VY = CellY * VertexPerCell; VY <= VertexPerCell * (CellY + 1); ++VY)
-			{
-				const int32 TerrainIdx = VX * VertexDim + VY;
-				if (TerrainIdx < 0 || TerrainIdx >= 81)
-				{
-					continue;
-				}
-				const uint8 SurfIdx = static_cast<uint8>((Mesh.Terrain[TerrainIdx] >> 2) & 0x1F);
-				if (SurfChar[SurfIdx] != 0)
-				{
-					bCellHasWater = true;
-				}
-				else
-				{
-					bCellFullyFlooded = false;
-				}
-			}
-		}
-		if (!bCellHasWater)
-		{
-			return 0.f;
-		}
-		if (bCellFullyFlooded)
-		{
-			return 0.89999998f;
-		}
-	}
-	else
-	{
-		return 0.f;
-	}
-
-	int32 TerrainIdx = CellX * VertexDim + CellY;
-	float InCellX = FMath::Fmod(LocalX, CellSize);
-	float InCellY = FMath::Fmod(LocalY, CellSize);
-	if (InCellX < 0.f)
-	{
-		InCellX += CellSize;
-	}
-	if (InCellY < 0.f)
-	{
-		InCellY += CellSize;
-	}
-	if (InCellX >= 12.f)
-	{
-		TerrainIdx += VertexDim;
-	}
-	if (InCellY >= 12.f)
-	{
-		TerrainIdx += 1;
-	}
-	TerrainIdx = FMath::Clamp(TerrainIdx, 0, 80);
-	const uint8 SurfIdx = static_cast<uint8>((Mesh.Terrain[TerrainIdx] >> 2) & 0x1F);
-	return SurfChar[SurfIdx] != 0 ? 0.44999999f : 0.1f;
+	if (!Mesh.bHasTerrain) return 0.f;
+	const int32 SW = X * VertexDim + Y, SE = SW + VertexDim;
+	const uint32 Code = GetPalCode(0,0,0,0, GetTerrainType(Mesh.Terrain[SW]), GetTerrainType(Mesh.Terrain[SE]),
+		GetTerrainType(Mesh.Terrain[SE+1]), GetTerrainType(Mesh.Terrain[SW+1]));
+	const FLinearColor Depths = GetWaterDepthsAc(Code);
+	const bool East = LocalX - X * CellSize >= CellSize * .5f;
+	const bool North = LocalY - Y * CellSize >= CellSize * .5f;
+	return North ? (East ? Depths.B : Depths.A) : (East ? Depths.G : Depths.R);
 }
 
 bool FACELandblockMeshBuilder::SampleHeightAc(const FACEBuiltLandblockMesh& Mesh, float LocalX, float LocalY, float& OutZAc, FVector* OutNormalAc)
@@ -562,6 +519,63 @@ bool FACELandblockMeshBuilder::SampleHeightAc(const FACEBuiltLandblockMesh& Mesh
 	return true;
 }
 
+bool FACELandblockMeshBuilder::IsOnRoad(const FACEBuiltLandblockMesh& Mesh, float AcX, float AcY)
+{
+	auto GetRoadBits = [&](int32 Vx, int32 Vy) -> uint32
+	{
+		Vx = FMath::Clamp(Vx, 0, CellDim);
+		Vy = FMath::Clamp(Vy, 0, CellDim);
+		const int32 Idx = Vx * VertexDim + Vy;
+		return (Idx >= 0 && Idx < 81) ? (static_cast<uint32>(Mesh.Terrain[Idx]) & 0x3u) : 0u;
+	};
+
+	constexpr float RoadWidth = 5.f;
+	constexpr float TileLength = CellSize; // 24
+	const int32 X = FMath::FloorToInt(AcX / TileLength);
+	const int32 Y = FMath::FloorToInt(AcY / TileLength);
+	const float RMin = RoadWidth;
+	const float RMax = TileLength - RoadWidth;
+	const uint32 R0 = GetRoadBits(X, Y);
+	const uint32 R1 = GetRoadBits(X, Y + 1);
+	const uint32 R2 = GetRoadBits(X + 1, Y);
+	const uint32 R3 = GetRoadBits(X + 1, Y + 1);
+	if (R0 == 0 && R1 == 0 && R2 == 0 && R3 == 0)
+	{
+		return false;
+	}
+	const float Dx = AcX - X * TileLength;
+	const float Dy = AcY - Y * TileLength;
+	if (R0 > 0)
+	{
+		if (R1 > 0)
+		{
+			if (R2 > 0)
+			{
+				return (R3 > 0) ? true : (Dx < RMin || Dy < RMin);
+			}
+			return (R3 > 0) ? (Dx < RMin || Dy > RMax) : (Dx < RMin);
+		}
+		if (R2 > 0)
+		{
+			return (R3 > 0) ? (Dx > RMax || Dy < RMin) : (Dy < RMin);
+		}
+		return (R3 > 0) ? (FMath::Abs(Dx - Dy) < RMin) : (Dx + Dy < RMin);
+	}
+	if (R1 > 0)
+	{
+		if (R2 > 0)
+		{
+			return (R3 > 0) ? (Dx > RMax || Dy > RMax) : (FMath::Abs(Dx + Dy - TileLength) < RMin);
+		}
+		return (R3 > 0) ? (Dy > RMax) : (TileLength + Dx - Dy < RMin);
+	}
+	if (R2 > 0)
+	{
+		return (R3 > 0) ? (Dx > RMax) : (TileLength - Dx + Dy < RMin);
+	}
+	return (R3 > 0) && (TileLength * 2.f - Dx - Dy < RMin);
+}
+
 uint32 FACELandblockMeshBuilder::GetPalCode(int32 R1, int32 R2, int32 R3, int32 R4, int32 T1, int32 T2, int32 T3, int32 T4)
 {
 	const uint32 TerrainBits = (static_cast<uint32>(T1) << 15) | (static_cast<uint32>(T2) << 10)
@@ -572,51 +586,59 @@ uint32 FACELandblockMeshBuilder::GetPalCode(int32 R1, int32 R2, int32 R3, int32 
 	return SizeBits | RoadBits | TerrainBits;
 }
 
-bool FACELandblockMeshBuilder::LoadTerrainSurface(uint32 TerrainType, FACEDatDecodedSurface& Out, uint32& OutTiling)
+const FACEDatTerrainTex* FACELandblockMeshBuilder::TerrainDescriptor(uint32 TerrainType) const
+{
+    for (const auto& Desc : TexMerge.TerrainDesc)
+        if (Desc.TerrainType == TerrainType) return &Desc.TerrainTex;
+    return TexMerge.TerrainDesc.IsEmpty() ? nullptr : &TexMerge.TerrainDesc[0].TerrainTex;
+}
+
+const FACEDatDecodedSurface* FACELandblockMeshBuilder::LoadTerrainSurface(uint32 TerrainType, float& OutTiling, int32 CellsAcross)
 {
 	OutTiling = 1;
-	if (const FACEDatDecodedSurface* Cached = TerrainSurfCache.Find(TerrainType))
+	if (const auto* Cached = TerrainSurfCache.Find(TerrainType))
 	{
-		Out = *Cached;
 		if (const uint32* Tile = TerrainTilingCache.Find(TerrainType))
 		{
 			OutTiling = *Tile;
 		}
-		return Out.bHasPixels;
+		return Cached->Get();
 	}
 
-	const FACEDatTerrainTex* Tex = nullptr;
-	for (const FACEDatTMTerrainDesc& Desc : TexMerge.TerrainDesc)
-	{
-		if (Desc.TerrainType == TerrainType)
-		{
-			Tex = &Desc.TerrainTex;
-			break;
-		}
-	}
-	if (!Tex && TexMerge.TerrainDesc.Num() > 0)
-	{
-		Tex = &TexMerge.TerrainDesc[0].TerrainTex;
-	}
+	const FACEDatTerrainTex* Tex = TerrainDescriptor(TerrainType);
 	if (!Tex || !Textures || Tex->TexGID == 0)
 	{
-		return false;
+		return nullptr;
 	}
 
 	OutTiling = FMath::Max(1u, Tex->TexTiling);
-	if (!Textures->DecodeSurfaceTexture(Tex->TexGID, Out))
+	const int32 Size = TexMerge.BaseTexSize ? int32(TexMerge.BaseTexSize) : BakeSize;
+	if (const auto* Imported = Artwork->Terrain(TerrainType))
 	{
-		return false;
+		// Region 13000000 gives cobblestone a 10 m repeat and the other
+		// imported base materials a 20 m repeat. AC1 cells span 24 m.
+		OutTiling = CellSize / ACELegionsSky::FEnvironment::TerrainRepeatMetres(Imported->SurfaceId);
+		return Artwork->Terrain(TerrainType,FMath::CeilToInt(Size / (OutTiling*CellsAcross)));
 	}
-	TerrainSurfCache.Add(TerrainType, Out);
-	TerrainTilingCache.Add(TerrainType, OutTiling);
-	return true;
+	auto Surface = MakeShared<FACEDatDecodedSurface, ESPMode::ThreadSafe>();
+	if (!Textures->DecodeSurfaceTexture(Tex->TexGID, *Surface) || !Surface->bHasPixels) return nullptr;
+	TerrainTilingCache.Add(TerrainType, Tex->TexTiling ? Tex->TexTiling : 1u);
+	return TerrainSurfCache.Add(TerrainType, MoveTemp(Surface)).Get();
 }
 
-FColor FACELandblockMeshBuilder::SampleTiled(const FACEDatDecodedSurface& Surf, float U, float V, uint32 Tiling) const
+FColor FACELandblockMeshBuilder::SampleTiled(const FACEDatDecodedSurface& Surf, float U, float V, float Tiling) const
 {
-	const float Tile = static_cast<float>(FMath::Max(1u, Tiling));
-	return Surf.SampleUV(U * Tile, V * Tile);
+	U *= Tiling;
+	V *= Tiling;
+	if ((Surf.SurfaceId >> 24) != 0x40) return Surf.SampleUV(U,V);
+	// Legions' diffuse stage uses linear filtering. A nearest-neighbour
+	// upscale here would permanently bake square texels into close terrain.
+	const float X = FMath::Frac(U)*Surf.Width-.5f, Y = FMath::Frac(V)*Surf.Height-.5f;
+	const int32 IX=FMath::FloorToInt(X), IY=FMath::FloorToInt(Y);
+	const int32 X0=(IX+Surf.Width)%Surf.Width, X1=(X0+1)%Surf.Width;
+	const int32 Y0=(IY+Surf.Height)%Surf.Height, Y1=(Y0+1)%Surf.Height;
+	const auto At=[&](int32 Col,int32 Row){return Surf.Pixels[Row*Surf.Width+Col].ReinterpretAsLinear();};
+	return FMath::BiLerp(At(X0,Y0),At(X1,Y0),At(X0,Y1),At(X1,Y1),X-IX,Y-IY).ToFColor(false);
 }
 
 void FACELandblockMeshBuilder::RotateUV(float U, float V, int32 Rot, float& OutU, float& OutV)
@@ -640,7 +662,7 @@ FColor FACELandblockMeshBuilder::SampleAlpha(const FACEDatDecodedSurface& Alpha,
 	return Alpha.SampleUV(RU, RV);
 }
 
-void FACELandblockMeshBuilder::MergeOverlay(TArray<FColor>& Pixels, int32 Size, const FACEDatDecodedSurface& Overlay, uint32 OverlayTiling, const FACEDatDecodedSurface& Alpha, int32 Rot) const
+void FACELandblockMeshBuilder::MergeOverlay(TArray<FColor>& Pixels, int32 Size, const FACEDatDecodedSurface& Overlay, float OverlayTiling, const FACEDatDecodedSurface& Alpha, int32 Rot, int32 CellsAcross, bool bDetail) const
 {
 	if (!Overlay.bHasPixels || !Alpha.bHasPixels || Size <= 0)
 	{
@@ -649,12 +671,12 @@ void FACELandblockMeshBuilder::MergeOverlay(TArray<FColor>& Pixels, int32 Size, 
 	for (int32 Y = 0; Y < Size; ++Y)
 	{
 		// Texture row 0 = V=0 = north (ACE LandUVs NW/NE).
-		const float V = (static_cast<float>(Y) + 0.5f) / static_cast<float>(Size);
+		const float V = (static_cast<float>(Y) + 0.5f) * CellsAcross / static_cast<float>(Size);
 		for (int32 X = 0; X < Size; ++X)
 		{
 			// Sample in ACE UV (U=0 west). Write column mirrored so the bake matches
 			// mesh UVs that are U-mirrored for AceVectorToUnreal(-X).
-			const float U = (static_cast<float>(X) + 0.5f) / static_cast<float>(Size);
+			const float U = (static_cast<float>(X) + 0.5f) * CellsAcross / static_cast<float>(Size);
 			const FColor A = SampleAlpha(Alpha, U, V, Rot);
 			// ImgTex::MergeTexture blends the encoded RGB bytes, not linear-light
 			// colors. Linearizing first brightens road/grass transition bands.
@@ -672,12 +694,13 @@ void FACELandblockMeshBuilder::MergeOverlay(TArray<FColor>& Pixels, int32 Size, 
 			Pixels[Idx] = FColor(
 				static_cast<uint8>((BaseWeight * Base.R + OverlayWeight * Over.R) >> 8),
 				static_cast<uint8>((BaseWeight * Base.G + OverlayWeight * Over.G) >> 8),
-				static_cast<uint8>((BaseWeight * Base.B + OverlayWeight * Over.B) >> 8), 255);
+				static_cast<uint8>((BaseWeight * Base.B + OverlayWeight * Over.B) >> 8),
+				CellsAcross > 1 ? (BaseWeight * Base.A + OverlayWeight * (bDetail && (Overlay.SurfaceId >> 24) == 0x40 ? 255u : 0u)) >> 8 : 255u);
 		}
 	}
 }
 
-void FACELandblockMeshBuilder::GetTerrainCodes(uint32 PCode, uint32 OutTypes[4]) const
+void FACELandblockMeshBuilder::GetTerrainCodes(uint32 PCode, uint32 OutTypes[4])
 {
 	OutTypes[0] = (PCode >> 15) & 0x1F; // SW
 	OutTypes[1] = (PCode >> 10) & 0x1F; // SE
@@ -941,7 +964,7 @@ bool FACELandblockMeshBuilder::ResolveGpuBlend(uint32 PCode, FACELandGpuBlend& O
 	return true;
 }
 
-bool FACELandblockMeshBuilder::BakePCode(uint32 PCode, TArray<FColor>& OutPixels, int32& OutW, int32& OutH)
+bool FACELandblockMeshBuilder::BakePCode(uint32 PCode, TArray<FColor>& OutPixels, int32& OutW, int32& OutH, int32 CellsAcross)
 {
 	OutW = 0;
 	OutH = 0;
@@ -962,40 +985,25 @@ bool FACELandblockMeshBuilder::BakePCode(uint32 PCode, TArray<FColor>& OutPixels
 	bool bAllRoad = false;
 	GetRoadCodes(PCode, RCodes, bAllRoad);
 
-	FACEDatDecodedSurface RoadSurf;
-	uint32 RoadTile = 1;
-	const bool bHaveRoadSurf = LoadTerrainSurface(RoadTerrainType, RoadSurf, RoadTile);
-
-	FACEDatDecodedSurface BaseSurf;
-	uint32 BaseTile = 1;
-	if (bAllRoad)
-	{
-		if (!bHaveRoadSurf)
-		{
-			return false;
-		}
-		BaseSurf = RoadSurf;
-		BaseTile = RoadTile;
-	}
-	else
-	{
-		if (!LoadTerrainSurface(TerrainTypes[0], BaseSurf, BaseTile))
-		{
-			return false;
-		}
-	}
+	float RoadTile = 1, BaseTile = 1;
+	const auto* RoadSurf = LoadTerrainSurface(RoadTerrainType, RoadTile,CellsAcross);
+	const auto* BaseSurf = bAllRoad ? RoadSurf : LoadTerrainSurface(TerrainTypes[0], BaseTile,CellsAcross);
+	if (!BaseSurf) return false;
+	if (bAllRoad) BaseTile = RoadTile;
 
 	OutW = Size;
 	OutH = Size;
 	OutPixels.SetNumUninitialized(Size * Size);
 	for (int32 Y = 0; Y < Size; ++Y)
 	{
-		const float V = (static_cast<float>(Y) + 0.5f) / static_cast<float>(Size);
+		const float V = (static_cast<float>(Y) + 0.5f) * CellsAcross / static_cast<float>(Size);
 		for (int32 X = 0; X < Size; ++X)
 		{
-			const float U = (static_cast<float>(X) + 0.5f) / static_cast<float>(Size);
+			const float U = (static_cast<float>(X) + 0.5f) * CellsAcross / static_cast<float>(Size);
 			// U-flip write to match mesh LandUVs mirrored for AceVectorToUnreal(-X).
-			OutPixels[Y * Size + (Size - 1 - X)] = SampleTiled(BaseSurf, U, V, BaseTile);
+			FColor& Pixel = OutPixels[Y * Size + (Size - 1 - X)];
+			Pixel = SampleTiled(*BaseSurf, U, V, BaseTile);
+			if (CellsAcross > 1) Pixel.A = !bAllRoad && (BaseSurf->SurfaceId >> 24) == 0x40 ? 255 : 0;
 		}
 	}
 
@@ -1007,10 +1015,10 @@ bool FACELandblockMeshBuilder::BakePCode(uint32 PCode, TArray<FColor>& OutPixels
 			{
 				break;
 			}
-			FACEDatDecodedSurface Overlay;
-			uint32 OverlayTile = 1;
+			float OverlayTile = 1;
 			const uint32 OverlayType = TerrainTypes[FMath::Min(i + 1, 3)];
-			if (!LoadTerrainSurface(OverlayType, Overlay, OverlayTile))
+			const auto* Overlay = LoadTerrainSurface(OverlayType, OverlayTile,CellsAcross);
+			if (!Overlay)
 			{
 				continue;
 			}
@@ -1020,10 +1028,10 @@ bool FACELandblockMeshBuilder::BakePCode(uint32 PCode, TArray<FColor>& OutPixels
 			{
 				continue;
 			}
-			MergeOverlay(OutPixels, Size, Overlay, OverlayTile, Alpha, Rot);
+			MergeOverlay(OutPixels, Size, *Overlay, OverlayTile, Alpha, Rot,CellsAcross);
 		}
 
-		if (bHaveRoadSurf)
+		if (RoadSurf)
 		{
 			for (int32 i = 0; i < 2; ++i)
 			{
@@ -1037,7 +1045,7 @@ bool FACELandblockMeshBuilder::BakePCode(uint32 PCode, TArray<FColor>& OutPixels
 				{
 					continue;
 				}
-				MergeOverlay(OutPixels, Size, RoadSurf, RoadTile, Alpha, Rot);
+				MergeOverlay(OutPixels, Size, *RoadSurf, RoadTile, Alpha, Rot,CellsAcross, false);
 			}
 		}
 	}
@@ -1045,18 +1053,117 @@ bool FACELandblockMeshBuilder::BakePCode(uint32 PCode, TArray<FColor>& OutPixels
 	return true;
 }
 
+// Masks repeat per AC1 cell. Diffuse maps stay separate so a road, its
+// shoulder, and all four terrain corners can each use their native texture.
+void FACELandblockMeshBuilder::BuildLayerMask(uint32 PCode, const uint32 Codes[3], FACETerrainBlend& Blend)
+{
+    uint32 Roads[2] = {};
+    bool AllRoad = false;
+    GetRoadCodes(PCode, Roads, AllRoad);
+    FACEDatDecodedSurface Masks[5];
+    int32 Rotations[5] = {};
+    int32 Size = 1;
+    for (int32 I = 0; I < 5; ++I)
+    {
+        const bool Found = I < 3
+            ? Codes[I] && FindTerrainAlpha(PCode, Codes[I], Masks[I], Rotations[I])
+            : Roads[I-3] && FindRoadAlpha(PCode, Roads[I-3], Masks[I], Rotations[I]);
+        if (Found) Size = FMath::Max3(Size, Masks[I].Width, Masks[I].Height);
+    }
+    Blend.Width = Blend.Height = Size;
+    Blend.Pixels.SetNumUninitialized(Size * Size);
+    for (int32 Y = 0; Y < Size; ++Y)
+        for (int32 X = 0; X < Size; ++X)
+        {
+            const float U = (X + .5f) / Size, V = (Y + .5f) / Size;
+            auto Retained = [&](int32 I) -> int32
+            {
+                return Masks[I].bHasPixels ? SampleAlpha(Masks[I], U, V, Rotations[I]).R : 255;
+            };
+            Blend.Pixels[Y * Size + Size - 1 - X] = FColor(
+                255 - Retained(0), 255 - Retained(1), 255 - Retained(2),
+                255 - (Retained(3) * Retained(4) + 127) / 255);
+        }
+}
+
 bool FACELandblockMeshBuilder::FillSectionBake(FACEBuiltLandblockSection& Section)
 {
-    Section.SharedBake = BlendCache->GetOrBuild(Section.PCode, CacheFingerprint, [&]() -> FACETerrainBlendCache::FBlendPtr
+    const uint64 ArtworkKey = Artwork->TerrainCacheKey(CacheFingerprint);
+    const int32 Cells = Artwork->TerrainTileCells(Section.PCode);
+    const bool Mixed = Cells > 1 && Artwork->UniformTerrainRepeats(Section.PCode) == 1.f;
+    uint32 Types[4] = {}, Codes[3] = {}, NativeType = 0;
+    int32 Count = 0;
+    if (Mixed) GetTerrainLayers(Section.PCode, Types, Codes, Count);
+    const uint32 OverlayId = Mixed && Count == 2 ? Artwork->TerrainBlendPair(Section.PCode, NativeType) : 0;
+    const bool UseLayers = Mixed && !OverlayId;
+    Section.SharedBake = BlendCache->GetOrBuild(Section.PCode, ArtworkKey, [&]() -> FACETerrainBlendCache::FBlendPtr
     {
         auto Blend = MakeShared<FACETerrainBlend, ESPMode::ThreadSafe>();
-        if (!(CacheFingerprint != 0 && ACEPCodeTileCache::LoadPrepared(Section.PCode, CacheFingerprint, *Blend)))
+        if (!(CacheFingerprint != 0 && ACEPCodeTileCache::LoadPrepared(Section.PCode, CacheFingerprint, *Blend, ArtworkKey)))
         {
-            if (!BakePCode(Section.PCode, Blend->Pixels, Blend->Width, Blend->Height)) return nullptr;
+            if (UseLayers)
+                BuildLayerMask(Section.PCode, Codes, *Blend);
+            else if (OverlayId)
+            {
+                int32 Rotation = 0;
+                FACEDatDecodedSurface Mask;
+                float Tiling = 1.f;
+                const auto* Native = LoadTerrainSurface(NativeType, Tiling, 1);
+                if (!Native || !FindTerrainAlpha(Section.PCode, Codes[0], Mask, Rotation))
+                {
+                    // Custom DATs may omit a transition. Keep the ordinary TexMerge
+                    // fallback in memory and retry the split on the next disk-cache build.
+                    if (!BakePCode(Section.PCode, Blend->Pixels, Blend->Width, Blend->Height, Cells)
+                        || !Blend->PrepareUploadMips()) return nullptr;
+                    Blend->CellsAcross = Cells;
+                    return Blend;
+                }
+                const int32 Size = TexMerge.BaseTexSize ? int32(TexMerge.BaseTexSize) : BakeSize;
+                Blend->Width = Blend->Height = Size;
+                Blend->Pixels.SetNumUninitialized(Size * Size);
+                for (int Y = 0; Y < Size; ++Y)
+                    for (int X = 0; X < Size; ++X)
+                    {
+                        const float U = (X + .5f) / Size, V = (Y + .5f) / Size;
+                        FColor& Pixel = Blend->Pixels[Y * Size + Size - 1 - X];
+                        Pixel = SampleTiled(*Native, U, V, Tiling);
+                        const uint8 BaseWeight = SampleAlpha(Mask, U, V, Rotation).R;
+                        Pixel.A = Types[0] == NativeType ? 255 - BaseWeight : BaseWeight;
+                    }
+            }
+            else if (Cells > 1 && Artwork->UniformTerrainRepeats(Section.PCode) > 1.f)
+            {
+                const auto* Native = Artwork->Terrain(Artwork->IsFullRoad(Section.PCode) ? RoadTerrainType : Section.PCode & 31);
+                Blend->Width = Native->Width;
+                Blend->Height = Native->Height;
+                Blend->Pixels.SetNumUninitialized(Native->Pixels.Num());
+                for (int32 Y=0; Y<Native->Height; ++Y)
+                    for (int32 X=0; X<Native->Width; ++X)
+                    {
+                        FColor& Pixel = Blend->Pixels[Y*Native->Width+Native->Width-1-X];
+                        Pixel = Native->Pixels[Y*Native->Width+X];
+                        Pixel.A = Artwork->IsFullRoad(Section.PCode) ? 0 : 255;
+                    }
+            }
+            else if (!BakePCode(Section.PCode,Blend->Pixels,Blend->Width,Blend->Height,Cells)) return nullptr;
             if (!Blend->PrepareUploadMips()) return nullptr;
             if (CacheFingerprint != 0)
-                ACEPCodeTileCache::SavePrepared(Section.PCode, CacheFingerprint, *Blend);
+                ACEPCodeTileCache::SavePrepared(Section.PCode, CacheFingerprint, *Blend, ArtworkKey);
         }
+        if (UseLayers)
+        {
+            auto SetLayer = [&](int32 Index, uint32 Type)
+            {
+                if (const auto* Imported = Artwork->Terrain(Type))
+                    Blend->Layers[Index] = {Imported->SurfaceId, Cells * CellSize / Artwork->TerrainRepeatMetres(Imported->SurfaceId)};
+                else if (const auto* Desc = TerrainDescriptor(Type))
+                    Blend->Layers[Index] = {Desc->TexGID, -float(FMath::Max(1u, Desc->TexTiling))};
+            };
+            for (int32 I = 0; I < Count; ++I) SetLayer(I, Types[I]);
+            if ((Section.PCode >> 20) & 255) SetLayer(4, RoadTerrainType);
+        }
+        Blend->CellsAcross = Mixed ? 1 : Cells;
+        Blend->OverlaySurfaceId = OverlayId;
         return Blend;
     });
     if (!Section.SharedBake) return false;

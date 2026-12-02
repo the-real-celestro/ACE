@@ -1,7 +1,12 @@
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Misc/AutomationTest.h"
+#include "Misc/ScopeExit.h"
+#include "ACEClientSubsystem.h"
 #include "ACESession.h"
 #include "ACEInventoryRules.h"
+#include "ACEEquipmentRules.h"
+#include "UI/ACEUIGameplayBinder.h"
+#include "Engine/GameInstance.h"
 #include "Protocol/ACEBinaryReader.h"
 #include "Protocol/ACEBinaryWriter.h"
 #include "Sockets.h"
@@ -41,10 +46,10 @@ bool FACERetailInventoryOrderTest::RunTest(const FString& Parameters)
         FACEBinaryWriter W; W.WriteUInt32(Id); W.WriteUInt32(Container); W.WriteInt32(Place); W.WriteInt32(Pack ? 1 : 0);
         FACEBinaryReader R(W.GetData()); Session.HandleInventoryPutObjInContainer(R);
     };
-    auto Send=[&](int32 Id,int32 Container,int32 Position)
+    auto Send=[&](int32 Id,int32 Container,int32 Position,bool bAutoMerge=true)
     {
         Session.CachedC2SPackets.Reset();
-        Session.SendPutItemInContainer(Id,Container,Position);
+        Session.SendPutItemInContainer(Id,Container,Position,bAutoMerge);
         uint32 Sequence=0; for(const auto& Pair:Session.CachedC2SPackets) Sequence=FMath::Max(Sequence,Pair.Key);
         if(!TestTrue(TEXT("Inventory drag sends reliable server action"),Sequence!=0))return;
         FACEBinaryReader Wire(Session.CachedC2SPackets[Sequence].Payload); Wire.Skip(16);
@@ -86,6 +91,7 @@ bool FACERetailInventoryOrderTest::RunTest(const FString& Parameters)
             TestEqual(TEXT("Merge full pickup quantity"),R.ReadUInt32(),12u);
         }
         TestEqual(TEXT("Merge waits for authoritative stack update"),Session.WorldObjects[501].StackSize,50);
+        Send(500,100,2,false); // Explicit cell drop has no automatic search through other bags.
         Session.WorldObjects[500].StackSize=0;
         Session.CachedC2SPackets.Reset(); Session.SendPutItemInContainer(500,100,0);
         Last=0; for(const auto& P:Session.CachedC2SPackets) Last=FMath::Max(Last,P.Key);
@@ -254,6 +260,91 @@ bool FACERetailInventoryOrderTest::RunTest(const FString& Parameters)
         TestFalse(TEXT("Recall clears nested loot lists"),Session.ContainerContents.Contains(700)||Session.ContainerContents.Contains(701));
         TestEqual(TEXT("Recall preserves items already picked up"),Session.WorldObjects[704].ContainerId,100);
         Session.OnCloseGroundContainer.Remove(CloseHandle);Session.OnPlayerTeleportStarted.Remove(PortalHandle);
+    }
+    // Reduced armor retains a broad wield mask on some servers. Only actual
+    // ClothingPriority coverage may evict another piece, regardless of which
+    // protocol message delivered the updated reduction.
+    for(const auto Slots : {TPair<int64,int64>(ACEEquipMask::ChestArmor,ACEEquipMask::UpperArmArmor),
+        {ACEEquipMask::AbdomenArmor,ACEEquipMask::LowerArmArmor},{ACEEquipMask::UpperLegArmor,ACEEquipMask::LowerLegArmor}})
+    for(int Source=0;Source<5;++Source)
+    {
+        Session.ClearWorldState();Session.PlayerGuid=100;Session.State=EACESessionState::InWorld;
+        const int64 OriginalSlots=Slots.Key|Slots.Value;
+        const uint32 ReducedCoverage=ACEInferClothingPriority(Slots.Key,ACEItemType::Armor);
+        auto New=Item(900,100,0);New.ItemType=ACEItemType::Armor;New.ValidLocations=OriginalSlots;
+        Session.UpsertWorldObject(New);
+        auto Old=Item(901,0,-1);Old.ItemType=ACEItemType::Armor;Old.WielderId=100;Old.CurrentWieldedLocation=Slots.Key;
+        Old.bHasClothingPriority=true;Old.ClothingPriority=ReducedCoverage;Session.UpsertWorldObject(Old);
+        auto Keep=Old;Keep.Guid=902;Keep.CurrentWieldedLocation=Slots.Value;
+        Keep.ClothingPriority=ACEInferClothingPriority(Slots.Value,ACEItemType::Armor);Session.UpsertWorldObject(Keep);
+        if(Source==0){Session.WorldObjects[900].ClothingPriority=ReducedCoverage;Session.WorldObjects[900].bHasClothingPriority=true;}
+        if(Source==1)
+        {
+            for(const auto Property:{TPair<int32,int32>(4,ReducedCoverage),{9,int32(OriginalSlots)}})
+            {
+                FACEBinaryWriter W;W.WriteUInt8(1);W.WriteUInt32(900);W.WriteUInt32(Property.Key);W.WriteInt32(Property.Value);
+                FACEBinaryReader R(W.GetData());Session.HandlePublicUpdatePropertyInt(R);
+            }
+        }
+        if(Source==2)
+        {
+            FACEBinaryWriter W;W.WriteUInt32(900);W.WriteUInt32(1);W.WriteUInt32(1); // successful integer appraisal
+            W.WriteUInt16(2);W.WriteUInt16(2);W.WriteUInt32(4);W.WriteUInt32(ReducedCoverage);W.WriteUInt32(9);W.WriteUInt32(uint32(OriginalSlots));
+            FACEBinaryReader R(W.GetData());Session.HandleIdentifyObjectResponse(R);
+        }
+        if(Source==3)
+        {
+            FACEBinaryWriter W;W.WriteUInt32(900);W.WriteUInt8(0x11);W.WriteUInt8(0);W.WriteUInt8(0);W.WriteUInt8(0);
+            W.WriteUInt32(1);W.WriteUInt32(0);W.WriteUInt32(0x02000001); // minimal physics/setup
+            for(int I=0;I<9;++I)W.WriteUInt16(1);W.Align();
+            W.WriteUInt32(0x54000);W.WriteString16L(TEXT("Reduced armor"));W.WriteUInt16(1);W.WriteUInt16(1);
+            W.WriteUInt32(ACEItemType::Armor);W.WriteUInt32(0);W.Align();
+            W.WriteUInt32(100);W.WriteUInt32(uint32(OriginalSlots));W.WriteUInt32(ReducedCoverage);W.Align();
+            FACEBinaryReader R(W.GetData());Session.HandleObjectCreate(R);
+        }
+        TestEqual(TEXT("Reduced coverage reaches equipment checks from each server path"),
+            ACEEquipmentRules::ClothingCoverage(Session.WorldObjects[900],OriginalSlots),
+            Source==4?ACEInferClothingPriority(OriginalSlots,ACEItemType::Armor):ReducedCoverage);
+        Session.CachedC2SPackets.Reset();Session.SendGetAndWieldItem(900,OriginalSlots);
+        TestEqual(TEXT("Reduced armor removes only a genuinely overlapping piece; legacy descriptions retain fallback"),Session.PendingEquipmentRemovals.Num(),Source==4?2:1);
+        TestTrue(TEXT("The truly overlapping armor must be stowed"),Session.PendingEquipmentRemovals.Contains(901));
+        TestEqual(TEXT("The released armor slot is preserved"),Session.PendingEquipmentRemovals.Contains(902),Source==4);
+        // Complete every server acknowledgement and check the actual wire, not
+        // just the predicted conflict list, before the replacement is wielded.
+        for(int I=0;I<3&&!Session.PendingEquipmentRemovals.IsEmpty();++I)Contains(Session.PendingEquipmentRemovals[0],100,1);
+        TestTrue(TEXT("All expected armor removals receive their acknowledgements"),Session.PendingEquipmentRemovals.IsEmpty());
+        TArray<uint32> Sequence;Session.CachedC2SPackets.GetKeys(Sequence);Sequence.Sort();
+        for(uint32 Seq:Sequence)
+        {
+            FACEBinaryReader R(Session.CachedC2SPackets[Seq].Payload);R.Skip(24);
+            const uint32 Action=R.ReadUInt32(),Id=R.ReadUInt32();
+            if(Source!=4 && Action==ACEGameAction::PutItemInContainer)TestEqual(TEXT("No removal packet targets retained armor"),Id,901u);
+        }
+        TestTrue(TEXT("Acknowledged removal releases the requested armor equip"),Session.bPendingEquipmentWieldSent);
+        if(Source!=4)TestEqual(TEXT("Retained piece remains equipped throughout swap"),Session.WorldObjects[902].WielderId,100);
+        // Reverse the equip order: a reduced piece already worn must also keep
+        // its place when armor for one of the released slots is equipped.
+        Session.ClearWorldState();Session.PlayerGuid=100;Session.State=EACESessionState::InWorld;
+        Old.CurrentWieldedLocation=OriginalSlots;Session.UpsertWorldObject(Old);
+        New.ValidLocations=Slots.Value;New.bHasClothingPriority=true;New.ClothingPriority=Keep.ClothingPriority;Session.UpsertWorldObject(New);
+        Session.SendGetAndWieldItem(900,Slots.Value);
+        TestTrue(TEXT("Equipping into a reduced piece's former slot needs no dequip"),Session.PendingEquipmentRemovals.IsEmpty()&&Session.bPendingEquipmentWieldSent);
+    }
+    {
+        Session.ClearWorldState();Session.PlayerGuid=100;
+        auto Stub=Item(910,0,-1);Stub.ItemType=ACEItemType::Armor;Stub.WielderId=100;
+        Stub.CurrentWieldedLocation=ACEEquipMask::ChestArmor|ACEEquipMask::UpperArmArmor;
+        Stub.bHasClothingPriority=true;Stub.ClothingPriority=ACEInferClothingPriority(Stub.CurrentWieldedLocation,Stub.ItemType);
+        Session.UpsertWorldObject(Stub);
+        auto Description=Item(910,0,-1);Description.ItemType=ACEItemType::Armor;Description.bHasClothingPriority=true;
+        Description.ClothingPriority=ACECoverageMask::OuterwearChest;Session.UpsertWorldObject(Description);
+        TestEqual(TEXT("Later description replaces login stub coverage without losing wield state"),Session.WorldObjects[910].ClothingPriority,int32(ACECoverageMask::OuterwearChest));
+        TestEqual(TEXT("Reduced description keeps its known owner"),Session.WorldObjects[910].WielderId,100);
+        Description.ClothingPriority=0;Session.UpsertWorldObject(Description);
+        TestEqual(TEXT("Explicit empty coverage is distinct from an omitted property"),ACEEquipmentRules::ClothingCoverage(Session.WorldObjects[910],Stub.CurrentWieldedLocation),0u);
+        FACEBinaryWriter W;W.WriteUInt8(1);W.WriteUInt32(910);W.WriteUInt32(9);W.WriteUInt32(uint32(ACEEquipMask::ChestArmor));
+        FACEBinaryReader R(W.GetData());Session.HandlePublicUpdatePropertyInt(R);
+        TestEqual(TEXT("Live reduction also updates valid wield locations"),Session.WorldObjects[910].ValidLocations,ACEEquipMask::ChestArmor);
     }
     // Stance changes delay dequipping on both ACE and GDLE. Only ContainID is the
     // completion event; the earlier public property update must not release Wield.
@@ -539,6 +630,7 @@ bool FACERetailInventoryOrderTest::RunTest(const FString& Parameters)
     Check(100,{4002,4004,4003,4005});
     Session.GetPackItemGuids(100,CurrentItems);
     TestEqual(TEXT("Self drop cancels by ID even after source slot changed"),ACEInventoryRules::DropInsertionIndex(CurrentItems,4003,4003,true),INDEX_NONE);
+    TestEqual(TEXT("Dropping immediately before the next item keeps the original slot"),ACEInventoryRules::DropInsertionIndex(CurrentItems,4003,4005,true),INDEX_NONE);
     TestEqual(TEXT("A disappeared destination cancels safely"),ACEInventoryRules::DropInsertionIndex(CurrentItems,4003,4000,true),INDEX_NONE);
     TestEqual(TEXT("Empty-cell drop appends after source removal"),ACEInventoryRules::DropInsertionIndex(CurrentItems,4003,0,true),3);
     TestEqual(TEXT("Partial stack keeps its source slot"),ACEInventoryRules::DropInsertionIndex(CurrentItems,4003,4005,false),3);
@@ -572,6 +664,23 @@ bool FACERetailInventoryOrderTest::RunTest(const FString& Parameters)
         const int32 Position=ACEInventoryRules::DropInsertionIndex(Ordered,Bag*10+3,Bag*10+9,true);
         Send(Bag*10+3,Bag,Position);Contains(Bag*10+3,Bag,Position);
         Check(Bag,{Bag*10+7,Bag*10+3,Bag*10+9});
+    }
+    Session.ContainerContents.Add(100,{{10,1},{77,2},{20,1},{300,0},{301,0}});
+    Session.ApplyPlayerInventoryProfile();
+    TArray<int32> MainSlots,PackSlots;
+    Session.GetPackItemGuids(100,MainSlots);Session.GetPlayerPackGuids(PackSlots);
+    TestTrue(TEXT("Undescribed contents hold their ordinary slots"),MainSlots==TArray<int32>{300,301});
+    TestTrue(TEXT("An undescribed focus holds its side-pack slot"),PackSlots==TArray<int32>{10,77,20});
+    Session.UpsertWorldObject(Item(302,0,INDEX_NONE));
+    Send(302,100,2);
+    Contains(302,100,2);
+    Check(100,{300,301,302});
+    {
+        Session.UpsertWorldObject(Item(330,100,0,true));
+        auto Inner=Item(331,330,0,true);Inner.ItemsCapacity=-1;Session.UpsertWorldObject(Inner);
+        Session.UpsertWorldObject(Item(332,330,0));
+        Session.GetPackItemGuids(330,MainSlots);Session.GetContainerPackGuids(330,PackSlots);
+        TestTrue(TEXT("An unopened nested pack occupies only a pack slot"),MainSlots==TArray<int32>{332}&&PackSlots==TArray<int32>{331});
     }
     // Manual unequip uses the same room checks as automatic weapon swaps.
     // ACE may otherwise remove equipment and silently restore it on failure.
@@ -757,6 +866,250 @@ bool FACERetailInventoryOrderTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("Remote unequip location still updates"),Session.WorldObjects[7].CurrentWieldedLocation,int64(0));
     Session.SocketC2S->Close(); Sockets->DestroySocket(Session.SocketC2S); Session.SocketC2S=nullptr;
     Receiver->Close(); Sockets->DestroySocket(Receiver);
+    return true;
+}
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FACENPCStackExchangeTest, "ACE.RetailParity.NPCStackExchange",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FACENPCStackExchangeTest::RunTest(const FString& Parameters)
+{
+    auto* GI = NewObject<UGameInstance>(); GI->Init();
+    ON_SCOPE_EXIT { GI->Shutdown(); };
+    auto* Client = GI->GetSubsystem<UACEClientSubsystem>();
+    auto& Session = *Client->GetSession();
+    auto* Binder = NewObject<UACEUIGameplayBinder>(); Binder->Client = Client;
+    auto* Sockets = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
+    auto* Receiver = Sockets->CreateSocket(NAME_DGram, TEXT("NPC stack exchange receiver"), false);
+    auto Address = Sockets->CreateInternetAddr(); bool Valid = false;
+    Address->SetIp(TEXT("127.0.0.1"), Valid); Address->SetPort(0);
+    if (!Receiver || !Receiver->Bind(*Address))
+    {
+        if (Receiver) Sockets->DestroySocket(Receiver);
+        AddError(TEXT("Could not create isolated NPC stack exchange fixture")); return false;
+    }
+    ON_SCOPE_EXIT { Receiver->Close(); Sockets->DestroySocket(Receiver); };
+    Receiver->GetAddress(*Address);
+    Session.SocketC2S = Sockets->CreateSocket(NAME_DGram, TEXT("NPC stack exchange sender"), false);
+    if (!TestNotNull(TEXT("NPC exchange sender exists"), Session.SocketC2S)) return false;
+    ON_SCOPE_EXIT
+    {
+        Session.SocketC2S->Close(); Sockets->DestroySocket(Session.SocketC2S); Session.SocketC2S = nullptr;
+    };
+    Session.ServerC2SAddr = Address; Session.IssacClient = MakeUnique<FACEIsaac>(123u);
+
+    auto Item = [](int32 Guid, int32 Container, int32 Place, bool Pack = false)
+    {
+        FACEWorldObject O; O.Guid = Guid; O.ContainerId = Container; O.PlacementPosition = Place;
+        O.ItemType = Pack ? ACEItemType::Container : ACEItemType::Misc;
+        O.ItemsCapacity = Pack ? 24 : 0; O.StackSize = 1; O.IconId = 0x060011CB;
+        return O;
+    };
+    auto StackUpdate = [&](uint8 Stamp, int32 Count)
+    {
+        FACEBinaryWriter W; W.WriteUInt32(ACEOpcode::SetStackSize); W.WriteUInt8(Stamp);
+        W.WriteUInt32(202); W.WriteUInt32(Count); W.WriteUInt32(Count * 100);
+        Session.ReceiveGameMessage(W.GetData());
+    };
+    auto Give = [&](int32 Count)
+    {
+        Session.CachedC2SPackets.Reset(); Session.SendGiveObjectRequest(900, 202, Count);
+        uint32 Last = 0; for (const auto& Pair : Session.CachedC2SPackets) Last = FMath::Max(Last, Pair.Key);
+        if (!TestTrue(TEXT("NPC gift sends a reliable request"), Last != 0)) return;
+        FACEBinaryReader R(Session.CachedC2SPackets[Last].Payload); R.Skip(24);
+        TestEqual(TEXT("NPC gift uses GiveObjectRequest"), R.ReadUInt32(), ACEGameAction::GiveObjectRequest);
+        TestEqual(TEXT("NPC gift retains recipient"), R.ReadUInt32(), 900u);
+        TestEqual(TEXT("NPC gift retains original stack GUID"), R.ReadUInt32(), 202u);
+        TestEqual(TEXT("NPC gift preserves the offered quantity"), R.ReadInt32(), Count);
+    };
+    auto CreateStack = [&](int32 Guid, const TCHAR* Name, int32 Count, int32 Value, int32 Container)
+    {
+        FACEBinaryWriter W; W.WriteUInt32(ACEOpcode::ObjectCreate); W.WriteUInt32(Guid);
+        W.WriteUInt8(0x11); W.WriteUInt8(0); W.WriteUInt8(0); W.WriteUInt8(0);
+        W.WriteUInt32(0); W.WriteUInt32(0);
+        for (int32 I = 0; I < ACEPhysicsTimeStamp::Count; ++I) W.WriteUInt16(1);
+        W.Align(); W.WriteUInt32(0x7008); // Value, StackSize, MaxStackSize, Container.
+        W.WriteString16L(Name); W.WriteUInt16(Guid == 202 ? 100 : 101); W.WriteUInt16(0x11CB);
+        W.WriteUInt32(ACEItemType::Misc); W.WriteUInt32(0); W.Align();
+        W.WriteUInt32(Value); W.WriteUInt16(Count); W.WriteUInt16(100); W.WriteUInt32(Container); W.Align();
+        Session.ReceiveGameMessage(W.GetData());
+    };
+    auto Contain = [&](int32 Guid, int32 Container, int32 Place, uint32 Stamp)
+    {
+        FACEBinaryWriter W;
+        W.WriteUInt32(ACEOpcode::GameEvent); W.WriteUInt32(100); W.WriteUInt32(Stamp);
+        W.WriteUInt32(ACEGameEvent::InventoryPutObjInContainer);
+        W.WriteUInt32(Guid); W.WriteUInt32(Container); W.WriteInt32(Place); W.WriteUInt32(0);
+        Session.ReceiveGameMessage(W.GetData()); Session.DrainOutOfOrderS2C();
+    };
+    auto Reward = [&](int32 Place)
+    {
+        // ACE sends a real ObjectCreate followed by the ordered containment
+        // receipt. The reward must not replace the offered stack.
+        CreateStack(300, TEXT("Writ of Refuge"), 1, 1, 100); Contain(300, 100, Place, 1);
+    };
+    auto ContainerQuality = [&](uint8 Stamp, int32 Container)
+    {
+        FACEBinaryWriter W; W.WriteUInt32(ACEOpcode::PublicUpdateInstanceId); W.WriteUInt8(Stamp);
+        W.WriteUInt32(202); W.WriteUInt32(2); W.WriteUInt32(Container);
+        Session.ReceiveGameMessage(W.GetData());
+    };
+
+    // Cover the main backpack, a side pack, and deeper ownership; reward
+    // ObjectCreate and the stack quantity can arrive on independent streams.
+    for (int32 Container : {100, 10, 20}) for (bool RewardFirst : {false, true})
+    {
+        Session.ClearWorldState(); Session.PlayerGuid = 100; Session.State = EACESessionState::InWorld;
+        Session.UpsertWorldObject(Item(100, 0, INDEX_NONE, true));
+        Session.UpsertWorldObject(Item(10, 100, 0, true));
+        Session.UpsertWorldObject(Item(20, 10, 0, true));
+        Session.UpsertWorldObject(Item(201, Container, 0));
+        auto Trinkets = Item(202, Container, 1); Trinkets.Name = TEXT("Ancient Falatacot Trinket");
+        Trinkets.StackSize = 3; Trinkets.MaxStackSize = 100; Trinkets.Value = 300; Trinkets.WeenieClassId = 100;
+        Session.UpsertWorldObject(Trinkets); Session.UpsertWorldObject(Item(203, Container, 2));
+        // Include authoritative inventory lists, so preserving only the
+        // WorldObjects record cannot conceal a lost bag membership reference.
+        for (int32 Bag : {100, 10, 20})
+        {
+            FACEBinaryWriter Contents; Contents.WriteUInt32(Bag);
+            Contents.WriteUInt32((Bag == 20 ? 0 : 1) + (Bag == Container ? 3 : 0));
+            if (Bag != 20) { Contents.WriteUInt32(Bag == 100 ? 10 : 20); Contents.WriteUInt32(1); }
+            if (Bag == Container) for (int32 Guid : {201, 202, 203})
+            { Contents.WriteUInt32(Guid); Contents.WriteUInt32(0); }
+            FACEBinaryReader R(Contents.GetData()); Session.HandleViewContents(R);
+        }
+        Binder->SelectedPackGuid = Container;
+        const uint64 BeforeGive = Binder->HashInventoryOverlayState();
+        Give(3);
+        TestEqual(TEXT("Offering the whole stack does not predict consumption"), Session.WorldObjects[202].StackSize, 3);
+        TestEqual(TEXT("Offering leaves the inventory UI unchanged"), Binder->HashInventoryOverlayState(), BeforeGive);
+
+        if (RewardFirst) Reward(Container == 100 ? 3 : 0);
+        const uint64 BeforeReply = Binder->HashInventoryOverlayState();
+        StackUpdate(11, 2);
+        TestTrue(TEXT("Partial hand-in refreshes the inventory count immediately"), Binder->HashInventoryOverlayState() != BeforeReply);
+        const uint64 AfterReply = Binder->HashInventoryOverlayState();
+        StackUpdate(10, 3);
+        FACEBinaryWriter Stale;
+        Stale.WriteUInt32(ACEOpcode::PublicUpdatePropertyInt); Stale.WriteUInt8(10);
+        Stale.WriteUInt32(202); Stale.WriteUInt32(12); Stale.WriteInt32(0);
+        Session.ReceiveGameMessage(Stale.GetData());
+        TestEqual(TEXT("Stale stack and quality replies cannot alter the visible remainder"), Binder->HashInventoryOverlayState(), AfterReply);
+        if (!RewardFirst) Reward(Container == 100 ? 3 : 0);
+
+        const auto Visible = Client->GetPackItems(Container);
+        const auto* Remainder = Visible.FindByPredicate([](const auto& O) { return O.Guid == 202; });
+        if (TestNotNull(TEXT("Remainder is visible in its original bag without relogging"), Remainder))
+        {
+            TestEqual(TEXT("One trinket is consumed per exchange"), Remainder->StackSize, 2);
+            TestEqual(TEXT("Remainder retains server value"), Remainder->Value, 200);
+            TestEqual(TEXT("Remainder retains original container"), Remainder->ContainerId, Container);
+            TestEqual(TEXT("Remainder retains original inventory slot"), Remainder->PlacementPosition, 1);
+        }
+        TestEqual(TEXT("Nested remainder still belongs to the player"), Session.ResolveContainerRoot(202), 100);
+        const auto MainPack = Client->GetPackItems(100);
+        const auto* Writ = MainPack.FindByPredicate([](const auto& O) { return O.Guid == 300; });
+        if (TestNotNull(TEXT("Reward create is visible alongside the remaining trinkets"), Writ))
+        {
+            TestEqual(TEXT("Exchange creates one writ"), Writ->StackSize, 1);
+            TestEqual(TEXT("Reward name survives wire decode"), Writ->Name, FString(TEXT("Writ of Refuge")));
+        }
+        TestEqual(TEXT("Partial exchange does not shift the following item"), Session.WorldObjects[203].PlacementPosition, 2);
+
+        StackUpdate(12, 1); Give(1);
+        TestTrue(TEXT("Final item waits for authoritative removal"), Session.WorldObjects.Contains(202));
+        const uint64 BeforeRemoval = Binder->HashInventoryOverlayState();
+        FACEBinaryWriter Removed; Removed.WriteUInt32(ACEOpcode::InventoryRemoveObject); Removed.WriteUInt32(202);
+        Session.ReceiveGameMessage(Removed.GetData());
+        TestFalse(TEXT("Final hand-in removes only the consumed stack"), Session.WorldObjects.Contains(202));
+        TestTrue(TEXT("Final hand-in invalidates the inventory UI"), Binder->HashInventoryOverlayState() != BeforeRemoval);
+        TestFalse(TEXT("Final hand-in leaves no phantom inventory slot"), Client->GetPackItems(Container).ContainsByPredicate(
+            [](const auto& O) { return O.Guid == 202; }));
+        TestEqual(TEXT("Final removal compacts the following item"), Session.WorldObjects[203].PlacementPosition, 1);
+        TestTrue(TEXT("Final removal preserves the earlier reward"), Session.WorldObjects.Contains(300));
+        StackUpdate(11, 2);
+        TestFalse(TEXT("Delayed stack update cannot resurrect a consumed item"), Session.WorldObjects.Contains(202));
+    }
+
+    // GDLE Monster::FinishGiveItem transfers the original GUID to the NPC.
+    // OnReceiveInventoryItem then consumes one and SimulateGiveObject returns
+    // the remainder using MakeAware/CreateObject plus Container IID=player;
+    // no second player-owned InventoryMove is required. OBJECT_MSG and the
+    // ordered PRIVATE_MSG can arrive in either order.
+    for (int32 ReturnOrder : {0, 1, 2})
+    {
+        Session.ClearWorldState(); Session.PlayerGuid = 100; Session.State = EACESessionState::InWorld;
+        Session.UpsertWorldObject(Item(100, 0, INDEX_NONE, true));
+        Session.UpsertWorldObject(Item(900, 0, INDEX_NONE));
+        Session.UpsertWorldObject(Item(201, 100, 0));
+        CreateStack(202, TEXT("Ancient Falatacot Trinket"), 3, 300, 100);
+        Session.WorldObjects[202].PlacementPosition = 1;
+        Session.UpsertWorldObject(Item(203, 100, 2));
+        FACEBinaryWriter Contents; Contents.WriteUInt32(100); Contents.WriteUInt32(3);
+        for (int32 Guid : {201, 202, 203}) { Contents.WriteUInt32(Guid); Contents.WriteUInt32(0); }
+        FACEBinaryReader R(Contents.GetData()); Session.HandleViewContents(R);
+        Binder->SelectedPackGuid = 100; Give(3);
+        ContainerQuality(1, 0); ContainerQuality(2, 0);
+        TestEqual(TEXT("Preliminary GDLE quality clears retain source ownership"), Session.WorldObjects[202].ContainerId, 100);
+        TestEqual(TEXT("Preliminary GDLE quality clears retain source slot"), Session.WorldObjects[202].PlacementPosition, 1);
+        auto ReturnDescription = [&] { CreateStack(202, TEXT("Ancient Falatacot Trinket"), 2, 200, 100); };
+        if (ReturnOrder == 0) ReturnDescription();
+        Contain(202, 900, 0, 1);
+        TestEqual(TEXT("GDLE whole-stack receipt transfers ownership to NPC"), Session.WorldObjects[202].ContainerId, 900);
+        TestFalse(TEXT("Transferred stack is absent until server returns it"), Client->GetPackItems(100).ContainsByPredicate(
+            [](const auto& O) { return O.Guid == 202; }));
+        StackUpdate(11, 2);
+        if (ReturnOrder == 1) ReturnDescription();
+        const uint64 BeforeReturn = Binder->HashInventoryOverlayState();
+        const uint64 BeforeRevision = Session.InventoryDataRevision;
+        ContainerQuality(3, 100);
+        if (ReturnOrder != 1)
+        {
+            TestTrue(TEXT("Unowned GDLE remainder returns on authoritative Container IID"),
+                Binder->HashInventoryOverlayState() != BeforeReturn);
+            TestTrue(TEXT("Container-only return invalidates cached plugin inventory"), Session.InventoryDataRevision > BeforeRevision);
+            TestTrue(TEXT("Container-only return restores main-pack membership"), Session.ContainerContents[100].ContainsByPredicate(
+                [](const auto& Ref) { return Ref.ItemGuid == 202; }));
+            TestEqual(TEXT("Retail Container IID return inserts at slot zero"), Session.WorldObjects[202].PlacementPosition, 0);
+            TestEqual(TEXT("Returned stack shifts the first surviving item"), Session.WorldObjects[201].PlacementPosition, 1);
+            TestEqual(TEXT("Returned stack shifts the second surviving item"), Session.WorldObjects[203].PlacementPosition, 2);
+        }
+        if (ReturnOrder == 2) ReturnDescription();
+        const auto ReturnedItems = Client->GetPackItems(100);
+        const auto* Returned = ReturnedItems.FindByPredicate([](const auto& O) { return O.Guid == 202; });
+        if (TestNotNull(TEXT("GDLE return keeps the remainder visible without relogging"), Returned))
+        {
+            TestEqual(TEXT("GDLE return contains the original stack GUID"), Returned->Guid, 202);
+            TestEqual(TEXT("GDLE return leaves all but one trinket"), Returned->StackSize, 2);
+            TestEqual(TEXT("GDLE return retains the adjusted value"), Returned->Value, 200);
+            TestEqual(TEXT("GDLE return is owned by the player"), Returned->ContainerId, 100);
+        }
+        const uint64 AfterReturn = Binder->HashInventoryOverlayState();
+        ContainerQuality(2, 900); // Stale retransmission must not undo the newer return.
+        ContainerQuality(4, 100); // Already-owned updates must not reinsert/reorder it.
+        TestEqual(TEXT("Stale or duplicate container qualities do not move the returned stack"), Binder->HashInventoryOverlayState(), AfterReturn);
+        CreateStack(300, TEXT("Writ of Refuge"), 1, 1, 100); Contain(300, 100, 3, 2);
+        TestTrue(TEXT("GDLE reward creation preserves returned stack"), Client->GetPackItems(100).ContainsByPredicate(
+            [](const auto& O) { return O.Guid == 202 && O.StackSize == 2; }));
+        TestTrue(TEXT("GDLE exchange also exposes its single reward"), Client->GetPackItems(100).ContainsByPredicate(
+            [](const auto& O) { return O.Guid == 300 && O.StackSize == 1; }));
+        if (ReturnOrder == 0)
+        {
+            ContainerQuality(5, 901); ContainerQuality(6, 0);
+            TestEqual(TEXT("Preliminary foreign/zero IID updates cannot move an owned stack"), Session.WorldObjects[202].ContainerId, 100);
+            Contain(202, 900, 0, 3);
+            ContainerQuality(10, 901); ContainerQuality(9, 100);
+            TestEqual(TEXT("Older return IID cannot override a newer foreign-container quality"), Session.WorldObjects[202].ContainerId, 900);
+            ContainerQuality(12, 0); ContainerQuality(11, 100);
+            TestEqual(TEXT("Older return IID cannot override a newer cleared-container quality"), Session.WorldObjects[202].ContainerId, 0);
+            Contain(202, 900, 0, 4);
+            Session.PendingInventoryTransfers.Add(202, FPlatformTime::Seconds());
+            ContainerQuality(13, 100);
+            TestEqual(TEXT("Container IID cannot complete a pending inventory request"), Session.WorldObjects[202].ContainerId, 900);
+            TestTrue(TEXT("Container IID cannot clear pending inventory arbitration"), Session.PendingInventoryTransfers.Contains(202));
+            Session.PendingInventoryTransfers.Remove(202);
+            ContainerQuality(14, 100);
+            TestEqual(TEXT("Unowned item can return after its pending request ends"), Session.WorldObjects[202].ContainerId, 100);
+        }
+    }
     return true;
 }
 #endif

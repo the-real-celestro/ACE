@@ -32,6 +32,7 @@ class ACECLIENT_API AACEPlayerController : public APlayerController
 {
 	GENERATED_BODY()
 	friend class FACEPerformanceScene;
+	friend class FACEFrontendFrameLimitTest;
 	friend class FACERemoteTurnTargetsTest;
 	friend class FACEWaspNetworkLagTest;
 	friend class FACEDungeonInterfacesTest;
@@ -56,6 +57,7 @@ class ACECLIENT_API AACEPlayerController : public APlayerController
 	friend class FACERetailWorldEntryTest;
 	friend class FACEPortalPlacementTest;
 	friend class FACEPortalDropTest;
+	friend class FACEPortalReportedPlacementsTest;
 	friend class FACEPortalMotionTest;
 	friend class FACELoadingTransitionTest;
 	friend class FACEPortalInterfaceTest;
@@ -186,6 +188,8 @@ public:
 	void EndUseApproach();
 	/** Release only the movement-only approach to a defeated combat target. */
 	void EndCombatApproachTo(int32 TargetGuid);
+	/** Movement-only target, excluding any pending Use/Give/pickup acknowledgment. */
+	int32 GetCombatApproachTarget() const;
 	bool IsUseApproachActive() const { return bServerMoveToActive; }
 	bool IsInventoryInteractionActive() const;
 	/** GameEvent UseDone — release local approach so idle StopMovement cannot cancel the chain. */
@@ -246,11 +250,15 @@ public:
 	int32 GetObjectCursorTargeting() const { return ObjectCursorTargetMode; }
 
 public:
+    void OpenClientHelp();
+    bool CloseClientHelp();
+    void PollClientUtilityKeys();
     class UACEUIGameplayBinder* GetActionDeckBinder() const { return DatGameplayBinder; }
     friend class FACEActionDeckTest;
     friend class FACERetailCursorTest;
     friend class FACEItemHoverRoutingTest;
 protected:
+	TSharedPtr<SWidget> ClientHelpPanel;
 	bool bDesktopInterfaceHidden = false;
 	UPROPERTY()
 	TObjectPtr<UACELoginWidget> LoginWidget = nullptr;
@@ -606,6 +614,7 @@ protected:
 	bool TickLogOffTransition();
 	void PreparePortalScreen();
 	void TickWorldTransition();
+	void ResolveWorldEntryDestinationCell();
 	void BeginWorldReveal();
 	void FinishWorldTransition();
 	bool IsWorldTransitionReady(FString* OutBlockingGate = nullptr, bool bIgnoreServerUnhide = false) const;
@@ -663,6 +672,9 @@ protected:
 	/** True after LoginComplete was sent for the current portal/enter-world transition. */
 	bool bPortalExitNotified = false;
 	bool bWorldEntryRecoveryAttempted = false;
+	FACEPosition CheckedWorldEntryPosition;
+	bool bWorldEntryPositionChecked = false;
+	bool bWorldEntryPositionOutsideCells = false;
 	bool bAwaitingRecoveryDestination = false;
 	float WorldEntryRecoveryElapsed = 0.f;
 	FString WorldEntryFailureReason;

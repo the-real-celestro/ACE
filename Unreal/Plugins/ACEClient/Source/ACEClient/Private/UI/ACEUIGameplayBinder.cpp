@@ -31,6 +31,7 @@
 #include "UI/ACEUICanvasWidget.h"
 #include "UI/ACEUIElementManager.h"
 #include "UI/ACEUIResourceResolver.h"
+#include "UI/ACEItemDragIcon.h"
 #include "UI/ACERetailTextBlock.h"
 #include "UI/ACEUILayoutResolver.h"
 #include "UI/ACEUIElement.h"
@@ -2004,6 +2005,19 @@ void UACEUIGameplayBinder::SanitizeFloatyPanelChrome()
 		}
 		Manager->SetElementVisibleByName(Page, false);
 	}
+	// Slumlord owns one translucent black DAT backdrop. Its Buy and
+	// Maintenance tabs inherit a second copy over exactly the same body.
+	for (const TCHAR* Name : {TEXT("HouseBuyPage"),TEXT("HouseMaintenancePage")})
+	{
+		const auto Page = Manager->FindElementByName(Name);
+		const auto Parent = Page ? Page->Parent.Pin() : nullptr;
+		if (Parent && Parent->ImageFileId == 0x06004CC2u && Page->ImageFileId == Parent->ImageFileId)
+		{
+			Page->ImageFileId = 0;
+			for (auto& State : Page->States)
+				if (State.Value.ImageFileId == Parent->ImageFileId) State.Value.ImageFileId = 0;
+		}
+	}
 	// Page bodies that re-paint the same slab as the floaty root (0x06004CC2) double-darken
 	// ("shadow over the interface areas" on Attributes/Titles/Options/Social tabs). Keep the
 	// root fill (inventory/skills rely on it); drop the redundant page copies. Inner list /
@@ -2279,6 +2293,7 @@ void UACEUIGameplayBinder::ToggleGameplayPanel(const FString& PageElementName, c
 
 void UACEUIGameplayBinder::HandleEscape()
 {
+	if (PlayerController && PlayerController->CloseClientHelp()) return;
 	if (PendingUseWithSourceGuid || (PlayerController && PlayerController->GetObjectCursorTargeting()))
 	{
 		CancelPendingUseWith();
@@ -3126,8 +3141,10 @@ void UACEUIGameplayBinder::BeginCombatPowerCharge(uint32 AttackHeight, bool bHel
 	bCombatPluginAttack = false; // a manual attack takes over from automation
 	if (PlayerController)
 	{
-		PlayerController->PrepareManualCombat(true);
-		bCombatMovementBlocked = PlayerController->IsJumpAirborne();
+		const bool bMovingMissile = CombatMode == int32(ACECombatMode::Missile) && Client && Client->GetSession()
+			&& Client->GetSession()->IsMissileMovementBlocked();
+		if (!bMovingMissile) PlayerController->PrepareManualCombat(true);
+		bCombatMovementBlocked = bMovingMissile || PlayerController->IsJumpAirborne();
 	}
 	bCombatAttackHeld = bHeld;
 	ReleasedAttackPower = RequestedAttackPower;
@@ -3169,6 +3186,8 @@ void UACEUIGameplayBinder::CancelCombatAttack()
 
 void UACEUIGameplayBinder::SetCombatMovementBlocked(bool bBlocked)
 {
+	if (CombatMode == int32(ACECombatMode::Missile) && Client && Client->GetSession())
+		bBlocked |= Client->GetSession()->IsMissileMovementBlocked();
 	const bool bWasBlocked = bCombatMovementBlocked;
 	bCombatMovementBlocked = bBlocked;
 	if (bBlocked)
@@ -3261,7 +3280,7 @@ bool UACEUIGameplayBinder::IsCombatPoseReady() const
 	if (Client && Client->IsInPortalSpace()) return false;
 	if (CombatMode != int32(ACECombatMode::Missile)) return true;
 	const auto Session = Client ? Client->GetSession() : nullptr;
-	if (!Session) return false;
+	if (!Session || Session->IsMissileMovementBlocked()) return false;
 	// ClientCombatSystem::PlayerInReadyPosition(true) requires an interpreted
 	// Ready substate in a missile style. Reload/Aim cannot build a new shot.
 	const uint32 Style = Session->GetCurrentStance();
@@ -5133,7 +5152,17 @@ void UACEUIGameplayBinder::UpdateInventoryDrag(FVector2D CanvasLocalPos)
 		InvDragIcon->SetPadding(FMargin(0.f));
 		InvDragIcon->SetVisibility(ESlateVisibility::HitTestInvisible);
 	}
-	SetIconDid(InvDragIcon, InvDragIconDid);
+	UTexture2D* DragTexture = ACEItemDragIcon::Resolve(Canvas->GetResourceResolver(),
+		Client ? Client->GetSession().Get() : nullptr, InvDragGuid, InvDragIconDid);
+	const auto DrawAs = DragTexture ? ESlateBrushDrawType::Image : ESlateBrushDrawType::NoDrawType;
+	if (InvDragIcon->Background.GetResourceObject() != DragTexture || InvDragIcon->Background.DrawAs != DrawAs)
+	{
+		FSlateBrush Brush;
+		Brush.SetResourceObject(DragTexture);
+		Brush.ImageSize = FVector2D(32, 32);
+		Brush.DrawAs = DrawAs;
+		InvDragIcon->SetBrush(Brush);
+	}
 	// ItemSlot's DAT accept/reject artwork belongs to the hovered destination cell.
 	if (PaperDollDragTargetIcon) PaperDollDragTargetIcon->SetVisibility(ESlateVisibility::Collapsed);
 	FString TargetName; int64 TargetMask = 0;
@@ -5534,9 +5563,17 @@ bool UACEUIGameplayBinder::TryFinishInventoryDrag(FVector2D CanvasLocalPos)
 	{
 		FACEWorldObject SourceBag;
         const bool HaveSourceBag = Client->GetWorldObject(Guid, SourceBag);
-		if (DragPackSlot != INDEX_NONE || (HaveSourceBag && ((SourceBag.ItemType & ACEItemType::Container) != 0
+		if (DragPackSlot != INDEX_NONE || (HaveSourceBag && (ACEInventoryRules::IsContainer(SourceBag)
+			|| (SourceBag.ItemType & ACEItemType::Container) != 0
             || (SourceBag.ObjectDescriptionFlags & ACEObjectDescFlag::RequiresPackSlot) != 0)))
 		{
+			FACEWorldObject TargetPack;
+			if(PackGuid && PackGuid!=Client->GetPlayerGuid() && Client->GetWorldObject(PackGuid,TargetPack)
+				&& TargetPack.ContainersCapacity!=0)
+			{
+				if(PackGuid!=Guid)MoveInventoryAmount(Guid,PackGuid,0,Amount);
+				return true;
+			}
 			int32 DestPlacement = 0;
 			for (int32 i = 0; i < PackSlots.Num() && i < PackSlotGuids.Num(); ++i)
 			{
@@ -5587,8 +5624,7 @@ bool UACEUIGameplayBinder::TryFinishInventoryDrag(FVector2D CanvasLocalPos)
 			LastInvClickTime = 0.0;
 			return true;
 		}
-		const int32 Container = SelectedPackGuid != 0 ? SelectedPackGuid
-			: (SourcePack != 0 ? SourcePack : Client->GetPlayerGuid());
+		const int32 Container = SelectedPackGuid != 0 ? SelectedPackGuid : Client->GetPlayerGuid();
 		const int32 InsertSlot = ResolveInventoryDropPlacement(Guid, Amount, Container, DestGuid);
 		const auto FinishLootPut = [&]()
 		{
@@ -5597,8 +5633,8 @@ bool UACEUIGameplayBinder::TryFinishInventoryDrag(FVector2D CanvasLocalPos)
 				PlayLocalPickupMotion(PlayerController);
 			}
 		};
-		if (InsertSlot != INDEX_NONE && !MergeInventoryAmount(Guid, DestGuid, Amount))
-			MoveInventoryAmount(Guid, Container, InsertSlot, Amount);
+		if (!MergeInventoryAmount(Guid, DestGuid, Amount) && InsertSlot != INDEX_NONE)
+			MoveInventoryAmount(Guid, Container, InsertSlot, Amount,false);
 		FinishLootPut();
 		return true;
 	}
@@ -8212,6 +8248,20 @@ bool UACEUIGameplayBinder::GetStatTooltipAt(FVector2D Absolute, FString& OutText
 	{
 		OutText = CastSpellLabel->GetToolTipText().ToString();
 		return !OutText.IsEmpty();
+	}
+	if (Canvas && ActivePanelPage==TEXT("SocialPanel_Field") && ActiveSocialTab==TEXT("FellowshipPage"))
+	{
+		// Retail labels do not receive Slate pointer events; use the shared
+		// themed tooltip hit test so clipped names and XP details work in VR too.
+		for (int32 I=0; I<FellowRows.Num(); ++I)
+		{
+			const UTextBlock* Name=FellowRows[I];
+			const UTextBlock* Stats=FellowDetailLabels.IsValidIndex(I*4)?FellowDetailLabels[I*4].Get():nullptr;
+			if (Name && Name->GetVisibility()!=ESlateVisibility::Collapsed && Canvas->IsWidgetExposedAt(Name,Absolute))
+			{OutText=Name->GetToolTipText().ToString();return !OutText.IsEmpty();}
+			if (Stats && Stats->GetVisibility()!=ESlateVisibility::Collapsed && Canvas->IsWidgetExposedAt(Stats,Absolute))
+			{OutText=Stats->GetToolTipText().ToString();return !OutText.IsEmpty();}
+		}
 	}
 	if (!Canvas || ActivePanelPage != TEXT("SkillManagementPanel_Field")) return false;
 	const bool Attributes = ActiveSkillTab == TEXT("AttributePage");

@@ -306,6 +306,11 @@ public:
 
 	/** Night/day land emissive. SceneryScale (-1 = derive) keeps interiors readable at night. */
 	void SetWorldEmissiveScale(float LandScale, float SceneryScale = -1.f, const FLinearColor& AmbientTint = FLinearColor::White);
+	float GetWorldEmissiveScale() const { return WorldEmissiveScale; } // personal: far-terrain
+	float GetWorldFogEndCm() const { return WorldFogEndCm; } // personal: far-scenery
+	void RegisterLandSky(UMaterialInstanceDynamic* Material);
+	void SetLandSky(UTexture2D* Mask, const FLinearColor& Motion, const FLinearColor& AmbientTint);
+	void SetSkyAnimationTime(double Seconds);
 
 	/** Retail linear distance fog (MinWorldFog→MaxWorldFog) on land/scenery materials. */
 	void SetWorldDistanceFog(float StartCm, float EndCm, const FLinearColor& Color, float Amount);
@@ -339,6 +344,8 @@ public:
 
 	/** Raw EnvCell unpack (Flags / CellPortals) without building draw geometry. */
 	bool LoadEnvCell(uint32 EnvCellId, FACEDatEnvCell& OutCell);
+	/** Resolve a portal/login cell hint from its position. Complete false means missing DAT geometry. */
+	bool ResolveWorldEntryCell(const FACEPosition& Position, uint32& OutCellId, bool& bComplete);
 
 	const FACEBuiltEnvCellMesh* GetOrBuildEnvCellMesh(uint32 EnvCellId, float WorldScale = 100.f);
 
@@ -405,7 +412,7 @@ public:
 	bool TryGetSetupPhysics(uint32 SetupId, float& OutStepUpHeight, float& OutHeight, float& OutRadius, uint32& OutDefaultAnimationId, float* OutStepDownHeight = nullptr,
 		FVector3f* OutSelectionOriginAc = nullptr, float* OutSelectionRadiusAc = nullptr);
 	/** Setup defaults used by the PhysicsScript/sound runtime. */
-	bool TryGetSetupRuntimeMetadata(uint32 SetupId, uint32& OutDefaultScriptId, uint32& OutScriptTableId, uint32& OutSoundTableId);
+	bool TryGetSetupRuntimeMetadata(uint32 SetupId, uint32& OutDefaultScriptId, uint32& OutScriptTableId, uint32& OutSoundTableId, bool* OutHasPointLight = nullptr);
 	bool GetSetupCollisionShapes(uint32 SetupId, TArray<FACEDatCollisionShape>& OutShapes, bool& bHasPhysicsBSP);
 	bool GetSetupMovementSpheres(uint32 SetupId, TArray<FACEDatCollisionShape>& OutSpheres);
 
@@ -428,6 +435,8 @@ public:
 	bool TryGetPluginSpellInfo(uint32 SpellId, uint32& School, uint32& Power, uint32& Category, uint32& Flags, double& Duration);
 	bool IsPluginSingleTargetOffensiveSpell(uint32 SpellId);
 	bool TryGetPluginSpellScarabs(uint32 SpellId, TMap<FString, int32>& OutRequirements);
+	uint32 GetPlayerSpellFocusMask() const;
+	bool TryGetPluginSpellComponents(uint32 SpellId, bool bHasFocus, TMap<FString, int32>& OutRequirements);
 	bool TryGetSpellDescription(uint32 SpellId, FString& OutDescription);
 	bool TryGetSpellExamination(uint32 SpellId, FString& OutDetails);
 	/** DisplayOrder from SpellTable — used to sort the spellbook like retail. */
@@ -494,6 +503,8 @@ public:
 	/** Retail skill meter: XP within the server-reported rank, not remaining XP to the skill cap. */
 	bool TryGetSkillRankProgress(int32 AdvancementClass, int32 Ranks, int32 CurrentXpSpent, float& OutProgress01);
 	bool TryGetXpToNextLevel(int64 TotalExperience, int32 CurrentLevel, int64& OutXpNeeded, float* OutProgress01 = nullptr);
+	/** Full cost of the next level, used by retail's level-weighted fellowship split. */
+	bool TryGetLevelExperienceCost(int32 Level, uint64& OutCost);
 
 	/**
 	 * True once after land mesh format changes — terrain presenter should respawn landblocks.
@@ -511,6 +522,10 @@ public:
 	/** Shared world fog; per-material FogAmount still opts interiors/previews out. */
 	UMaterialParameterCollection* GetRuntimeFogCollection() const;
 	UMaterialParameterCollection* GetRuntimePortalCollection() const;
+	UMaterialParameterCollection* GetRuntimeFarSceneryCollection() const;
+	/** Dedicated far-object coverage; near scenery retains its original opaque/cutout material. */
+	UMaterialInterface* GetFarSceneryMaterial(UMaterialInterface* Source, bool bPreserveLighting = false);
+	void SetFarSceneryFadeRadius(UWorld* World, float RadiusCm, bool bEnabled, const FVector& Anchor = FVector::ZeroVector);
 	UMaterialInterface* GetVRComfortMaterial();
 	/** PhysicsBSP sections must not use VertexColor/WorldGrid (lit → black with GI off). */
 	UMaterialInterface* EnsureInvisibleCollisionMaterial();
@@ -519,8 +534,9 @@ public:
 	UMaterialInterface* GetOrCreateStaticMeshMaterial(uint32 SurfaceId, bool bWrapTexture = false);
 	/** Outdoor landblock scenery (plants / stabs) — DefaultLit so CSM casts onto and from them. */
 	UMaterialInterface* GetOrCreateOutdoorLitMaterial(uint32 SurfaceId, bool bWrapTexture = false);
-	UMaterialInterface* GetOrCreateEnvCellMaterial(uint32 SurfaceId, bool bWrapTexture = false);
+	UMaterialInterface* GetOrCreateEnvCellMaterial(uint32 SurfaceId, bool bWrapTexture = false, bool bEnclosed = false);
 	void SetInteriorAmbient(const FLinearColor& Color);
+	void RefreshDungeonLighting();
 	void SetInteriorUsesOutdoorAmbient(bool bUseOutdoor);
 	/**
 	 * Particle GfxObj materials — never opaque solid swatches (those look like emitter squares).
@@ -538,8 +554,9 @@ public:
 	/** Dedicated retail CreatureMode vertex lighting, isolated from world fog and materials. */
 	UMaterialInterface* CreateExaminationMaterial(UMaterialInterface* Source, UObject* Outer);
 	UMaterialInterface* GetUniformInteriorMaterial(UMaterialInterface* Source);
+	UMaterialInterface* GetDungeonObjectMaterial(UMaterialInterface* Source);
 	UMaterialInterface* GetWorldObjectMaterial(UMaterialInterface* Source);
-	void UpdateWorldObjectLighting(UMaterialInstanceDynamic* Material, bool bInterior);
+	void UpdateWorldObjectLighting(UMaterialInstanceDynamic* Material, bool bInterior, bool bEnclosed = false);
 	/** Land cell TexMerge bake → MID (cached by PCode). */
 	UMaterialInterface* GetOrCreateLandMaterial(uint32 PCode, const TArray<FColor>& Pixels, int32 Width, int32 Height,
 		FACETerrainBlendCache::FBlendPtr SharedBlend = nullptr);
@@ -598,6 +615,7 @@ public:
 	UMaterialInterface* EnsureAceUnlitMaskedMaterialBase();
 	UMaterialInterface* EnsureAceOutdoorLitMaterialBase();
 	UMaterialInterface* EnsureAceOutdoorLitMaskedMaterialBase();
+	UMaterialInstanceDynamic* GetImportedSceneryMaterial(uint32 TextureId, bool bMasked = true);
 	/** Soft translucency (lifestones / glass) — Translucent Opacity from texture A * OpacityMul. */
 	UMaterialInterface* EnsureAceUnlitTranslucentMaterialBase();
 	/** Additive FX (portal swirls / spell particles) — Additive emissive * OpacityMul. */
@@ -703,6 +721,8 @@ private:
 	uint64 ComputeDatFingerprint() const;
 	void TryStartDiskCacheMaintenance();
 	void PumpLandblockBuildQueue();
+	void RefreshResidentTerrainArtwork();
+	TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> CancelArtworkBake;
 	void OnLandblockBuildComplete(uint32 LandblockId, float WorldScale, int32 Generation, bool bOk, TSharedPtr<FACEBuiltLandblockMesh> Mesh);
 
 	void PumpSetupBuildQueue();
@@ -740,6 +760,7 @@ private:
 	TUniquePtr<FACELandSurfaceAtlas> LandAtlas;
 	mutable TUniquePtr<FACEDatMotionPlayer> MotionPlayer;
 	friend class FACERetailMeshApplicationTest;
+	friend class FACEWaterTargetTest;
 	friend class FACEMissingDatLoginTest;
 	friend class FACETerrainArrivalTest;
 	friend class FACEDoorwayGeometryCacheTest;
@@ -786,7 +807,7 @@ private:
 		uint32 Animation = 0, Script = 0, ScriptTable = 0, SoundTable = 0;
 		TArray<FACEDatCollisionShape> Shapes;
 		TArray<FACEDatCollisionShape> MovementSpheres;
-		bool bPhysicsBSP = false, bValid = false;
+		bool bPhysicsBSP = false, bValid = false, bHasPointLight = false;
 		uint64 LastUse = 0;
 	};
 	const FSetupRuntimeMetadata* FindSetupRuntimeMetadata(uint32 SetupId);
@@ -911,6 +932,11 @@ private:
 
 	UPROPERTY(Transient)
 	TObjectPtr<UMaterialInterface> LandMaterialBase;
+	TSet<TWeakObjectPtr<UMaterialInstanceDynamic>> LandSkyInstances;
+	UPROPERTY(Transient)
+	TObjectPtr<UTexture2D> LandCloudMask;
+	FLinearColor LandCloudMotion = FLinearColor::Transparent;
+	FLinearColor LandSkyTint = FLinearColor::White;
 
 	UPROPERTY(Transient)
 	TObjectPtr<UMaterialInterface> LandLookOutMaterialBase;
@@ -994,7 +1020,7 @@ private:
 
 	UPROPERTY(Transient)
 	TMap<uint32, TObjectPtr<UMaterialInstanceDynamic>> TexturedMaterialCache;
-    struct FSurfaceMaterialRecord {TWeakObjectPtr<UMaterialInstanceDynamic> Material;uint64 LastUse=0;};
+    struct FSurfaceMaterialRecord {TWeakObjectPtr<UMaterialInstanceDynamic> Material;uint64 LastUse=0;float Luminosity=0.f;};
     TMap<uint64,FSurfaceMaterialRecord> SurfaceMaterials;
     uint64 SurfaceMaterialClock=0;
     void ResetSurfaceMaterialCache(TMap<uint32,TObjectPtr<UMaterialInstanceDynamic>>& Cache,uint32 Kind);
@@ -1040,8 +1066,23 @@ private:
 	TMap<uint8, TObjectPtr<UMaterialInterface>> ExaminationMaterialBases;
 	UPROPERTY() TMap<uint8, TObjectPtr<UMaterialInterface>> InteriorObjectMaterialBases;
 	TMap<TWeakObjectPtr<UMaterialInterface>, TWeakObjectPtr<UMaterialInterface>> InteriorObjectMaterials;
+	TMap<TWeakObjectPtr<UMaterialInterface>, TWeakObjectPtr<UMaterialInterface>> DungeonObjectMaterials;
 	TMap<TWeakObjectPtr<UMaterialInterface>, TWeakObjectPtr<UMaterialInstanceDynamic>> WorldObjectMaterials;
-	TMap<TWeakObjectPtr<UMaterialInstanceDynamic>, bool> WorldLightingInstances;
+	UPROPERTY(Transient) TMap<uint8, TObjectPtr<UMaterialInterface>> FarSceneryMaterialBases;
+	TMap<TWeakObjectPtr<UMaterialInterface>, TWeakObjectPtr<UMaterialInstanceDynamic>> FarSceneryMaterials;
+	TMap<TWeakObjectPtr<UMaterialInterface>, TWeakObjectPtr<UMaterialInstanceDynamic>> FarSceneryFixedMaterials;
+	UMaterialInterface* EnsureFarSceneryMaterialBase(uint8 Kind);
+	enum class EObjectLightEnvironment : uint8 { Outdoors, Interior, Dungeon };
+	TMap<TWeakObjectPtr<UMaterialInstanceDynamic>, EObjectLightEnvironment> WorldLightingInstances;
+	TMap<uint32, TWeakObjectPtr<UMaterialInstanceDynamic>> ImportedSceneryMaterials;
+	uint32 SceneryMaterialCrc = 0;
+	UPROPERTY(Transient)
+	TObjectPtr<UTexture2D> LegionsGroundDetailTexture;
+	uint32 GroundDetailCrc = 0;
+	UPROPERTY(Transient)
+	TMap<uint32,TObjectPtr<UTexture2D>> LegionsBlendOverlays;
+	uint32 BlendOverlayCrc = 0;
+	void ApplyLegionsGroundMaterial(UMaterialInstanceDynamic* Material, uint32 PCode, const FACETerrainBlend* Blend);
 
 	UPROPERTY(Transient)
 	TMap<uint64, TObjectPtr<UTexture2D>> ResolvedTextureCache;
@@ -1053,6 +1094,7 @@ private:
 	uint64 ResolvedCacheClock = 0;
 
 	int32 AppliedSurfaceUnpackVersion = 0;
+	uint64 LoadedTerrainArtwork = 0, LoadedSceneryArtwork = 0;
 	bool bLandMeshReloadRequested = false;
 
 	/** Invalidates in-flight landblock workers when DATs are replaced / torn down. */

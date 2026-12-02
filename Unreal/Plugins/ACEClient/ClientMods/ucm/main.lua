@@ -4,6 +4,7 @@ local targeting_status
 local route_direction=1
 local route_join_pending,route_join_scan=true,nil
 local route_trail,route_walking,route_returning={},false,false
+local route_shortcut,route_position_revision=nil,nil
 local route_teleport,route_revision,blocked_serial=nil,nil,nil
 local route_blocks=0
 local navigation_paused,door_attempts=nil,{}
@@ -76,6 +77,7 @@ local function prune_history(s)
   if key:sub(1,2)=='id' then id=tonumber(key:sub(3))
   elseif key:sub(1,5)=='equip' then id=target_id(key:sub(6))
   elseif key:sub(1,6)=='corpse' then id=tonumber(key:sub(7))
+  elseif key:sub(1,6)=='pickup' then id=tonumber(key:sub(7))
   elseif key:sub(1,6)=='debuff' then id=target_id(key:sub(7))
   elseif key:sub(1,6)=='helper' then id=tonumber(key:sub(7,-2)) end
   if value==0 or (id and not present[id]) then item_attempts[key]=nil end
@@ -113,9 +115,18 @@ end
 local function pct(v,m) return m>0 and v*100/m or 0 end
 local function result(a,status) return {action=a,status=status} end
 local function loot_progress(status) return {status=status,continue_work=true} end
+local function request_pickup(s,item,amount,owned,before,after,rule,status)
+ local key='pickup'..item.id
+ item_attempts[key]=(item_attempts[key] or 0)+1
+ loot_scan={}
+ loot_pending={container=s.container,empties=#s.contents==1 and amount==item.count,before=before,
+  amount=amount,id=item.id,count=item.count,wcid=item.wcid,expected=(owned[item.wcid] or 0)+amount,
+  failure_serial=s.inventory_failure_serial or 0,expires=s.time+10,after=after,name=item.name,rule=rule}
+ return {action='loot',item=item.id,amount=amount,continue_work=true,status=status}
+end
 local function pause_navigation(reason)
  navigation_paused='Navigation paused: '..reason..'. UCM remains active; enable Follow route to retry'
- route_pending=nil;route_trail={};route_returning=false;route_walking=false
+ route_pending=nil;route_trail={};route_returning=false;route_walking=false;route_shortcut=nil
  route_join_pending=true;route_join_scan=nil
  return result('pause_navigation',navigation_paused)
 end
@@ -328,7 +339,10 @@ local function buff_refresh_window(s,p,duration)
  local refresh=math.max(10,p.refresh_seconds or 300)
  -- VT fz/gw: after starting a buff, include near-expiring neighbours for 30s.
  if s.time<buff_recast_until then refresh=refresh+30 end
- return duration and duration>0 and math.min(refresh,duration*.5) or refresh
+ -- Idle maintenance must not top off a short bane halfway through its life
+ -- just because the configured window is longer than the spell itself.
+ local fraction=p.idle_buff_topoff and .1 or .5
+ return duration and duration>0 and math.min(refresh,duration*fraction) or refresh
 end
 local function timed_buff(e)
  -- VT gz.cs sends only positive-duration enchantments to BuffController.
@@ -360,14 +374,22 @@ local function compute_buff(s,p)
  local item_targets=p.item_buff_targets and #p.item_buff_targets>0
  local margin=p.buff_skill_margin or p.skill_margin or 30
  local tiers={[2]=p.life_buff_level or 0,[3]=p.item_buff_level or 0,[4]=p.creature_buff_level or 0}
+ -- Imported limits refer to character level when the magic school is untrained.
+ local untrained_limits={[2]=p.untrained_life_buff_max_character_level,
+  [3]=p.untrained_item_buff_max_character_level,[4]=p.untrained_creature_buff_max_character_level}
+ local school_allowed={}
+ for school=2,4 do
+  local limit=untrained_limits[school]
+  school_allowed[school]=limit==nil or trained[combat_school_skill[school]] or (s.level or 0)<=limit
+ end
  for _,v in ipairs(catalog_groups.buffs) do
-  if item_targets and v.known~=false and v.beneficial and v.school==3 and (v.duration or 0)>0 and (v.skill or 0)>=v.power+margin and buff_tier(v,p) and not excluded[v.category] then
+  if item_targets and school_allowed[3] and v.known~=false and v.beneficial and v.school==3 and (v.duration or 0)>0 and (v.skill or 0)>=v.power+margin and buff_tier(v,p) and not excluded[v.category] then
    if not item_best[v.category] or item_best[v.category].power<v.power then
     if s.time<(unavailable_spells[v.id] or 0) or not catalog_supplied[v.id] then item_blocked[v.category]=true
     else item_best[v.category]=v end
    end
   end
-  if v.known~=false and (v.school~=3 or p.item_buffs_enabled~=false) and (v.self_buff or (v.beneficial and v.school==3 and (v.duration or 0)>0
+  if school_allowed[v.school]~=false and v.known~=false and (v.school~=3 or p.item_buffs_enabled~=false) and (v.self_buff or (v.beneficial and v.school==3 and (v.duration or 0)>0
    and (v.caster_target or band(v.target_type,0x8107)~=0))) then
   local eligible=eligibility[v.category]
   if eligible==nil then
@@ -468,6 +490,10 @@ end
 local buff_plan
 local function next_buff(s,p)
  local keys={'auto_buffs','item_buffs_enabled','buffs','excluded_buffs','excluded_buff_spells','item_buff_targets','buff_items','skill_margin','buff_skill_margin','refresh_seconds','creature_buff_level','life_buff_level','item_buff_level','protection_profile','bane_profile','protection_custom','bane_custom'}
+ keys[#keys+1]='idle_buff_topoff'
+ keys[#keys+1]='untrained_life_buff_max_character_level'
+ keys[#keys+1]='untrained_item_buff_max_character_level'
+ keys[#keys+1]='untrained_creature_buff_max_character_level'
  local same=buff_plan and buff_plan.snapshot==s
  if same then for _,k in ipairs(keys) do if buff_plan.options[k]~=p[k] then same=false;break end end end
  if not same then
@@ -903,7 +929,7 @@ local function meta_action(a,s,p)
  elseif t==3 then for _,c in ipairs(a.children) do local e=meta_action(c,s,p);if e then return e end end
  elseif t==4 then
   meta.route=a.route;meta.route_profile=a.route_profile;point=1;route_direction=1;route_pending=nil;route_join_pending=true;route_join_scan=nil;meta.route_revision=meta.route_revision+1;meta.route_changed=true
-  route_trail={};route_returning=false;route_walking=false
+  route_trail={};route_returning=false;route_walking=false;route_shortcut=nil
  elseif t==5 then
   if #meta.stack>=128 then return 'Meta call stack exceeds 128 entries' end
   meta.stack[#meta.stack+1]=q.ret;meta_state(q.st,s)
@@ -1016,7 +1042,7 @@ local function meta_tick(s,p)
   if not first and p.vt_loaded_kind=='met' then meta={name='Default',fired={},stack={},options=meta.options,queue={},profile_revision=p.vt_revision,route_revision=0};meta_vars={};meta_state('Default',s) end
   if not first and (p.vt_loaded_kind=='nav' or p.vt_loaded_kind=='met') then
    point=1;route_direction=1;route_pending=nil;route_join_pending=true;route_join_scan=nil;meta.route=nil;meta.route_changed=false
-   route_trail={};route_returning=false;route_walking=false
+   route_trail={};route_returning=false;route_walking=false;route_shortcut=nil
   end
   meta.loading=false
   meta.awaiting_load=false
@@ -1339,6 +1365,10 @@ local function vendor_work(s,p,inventory,option)
  -- across logins. Wait for server inventory replication before buying again.
  -- Recovery may run while waiting. Its untagged UseDone/errors cannot confirm
  -- or reject a vendor transaction; quantities and deadlines are authoritative.
+ -- Use the same spendable balance as the vendor window. Keep the physical-coin
+ -- fallback only for older hosts that do not expose the vendor purse yet.
+ local funds=s.vendor_purchase_funds
+ if funds==nil then funds=s.pyreals or 0 end
  local stock_counts
  local function stock_count(wcid,name)
   if not stock_counts then
@@ -1370,14 +1400,14 @@ local function vendor_work(s,p,inventory,option)
    end
    if source and source.count==q.before-q.count and candidate then
     q.phase='sell';q.id=candidate.id;q.deadline=s.time+15;q.serial=s.action_serial or 0;q.known=nil
-    q.money=s.pyreals or 0
+    q.money=funds
     return {action='sell_note',vendor=q.vendor,item=q.id,count=q.count,status='Redeeming '..q.count..' '..q.name..' for supplies'}
    end
    return result(nil,'Waiting for trade note split')
   end
   -- Require both sides of the transaction. Replication may deliver the money
   -- before the sold object disappears, or vice versa.
-  if not source and (s.pyreals or 0)>=q.money+q.count*q.unit_value then note_pending=nil
+  if not source and funds>=q.money+q.count*q.unit_value then note_pending=nil
   else return result(nil,'Waiting for trade note proceeds') end
  end
  if purchase_pending then
@@ -1385,7 +1415,7 @@ local function vendor_work(s,p,inventory,option)
   if not option('vendor_restock',false) or (s.vendor or 0)~=q.vendor then
    purchase_pending=nil;return result(nil,'Purchase wait cancelled: vendor or restocking changed')
   end
-  if stock_count(q.wcid,q.name)>=q.expected then purchase_pending=nil
+  if stock_count(q.wcid,q.name)>=q.expected and (not q.cost or funds<=q.money-q.cost) then purchase_pending=nil
   elseif s.time>=q.deadline then
    return failed('Purchase not confirmed: check currency, pack space and vendor stock')
   else return result(nil,'Waiting for purchased '..q.name) end
@@ -1399,31 +1429,52 @@ local function vendor_work(s,p,inventory,option)
     if have<r.quantity then
      local v=stock[r.item_wcid] and stock[r.item_wcid][r.item_name]
      if v then
-      local count=math.min(r.quantity-have,v.limit)
-      local cost=v.unit_value and math.max(1,math.ceil(v.unit_value*(v.sell_rate or 1)*count-.1))
-      if cost and s.vendor_uses_pyreals and (s.pyreals or 0)<cost then
-       local deficit=cost-(s.pyreals or 0);local candidates,total={},0;local reserved={}
+      local count=math.min(r.quantity-have,v.limit,v.room or v.limit)
+      if count<=0 then return failed('Free a pack slot for '..r.item_name) end
+      local price=v.unit_value and v.unit_value*(v.sell_rate or 1)
+      local check_funds=s.vendor_uses_pyreals or s.vendor_purchase_funds~=nil
+      if price and price>0 and check_funds and funds>=math.max(1,math.ceil(price-.1)) then
+       count=math.min(count,math.floor((funds+.1)/price))
+      end
+      local cost=price and math.max(1,math.ceil(price*count-.1))
+      if cost and (s.vendor_uses_pyreals or s.vendor_purchase_funds~=nil) and funds<cost then
+       if not s.vendor_uses_pyreals then return failed('Not enough vendor currency for '..r.item_name) end
+       local deficit=cost-funds;local candidates,total,fitting_value={},0,0;local reserved={}
+       local slots=s.vendor_free_slots or 100000
+       local coin_stack=s.vendor_coin_stack or 25000
        for _,rule in ipairs(p.vendor_rules or {}) do
         if rule.enabled~=false and rule.server==s.world_name and rule.vendor_wcid==s.vendor_wcid and rule.vendor_name==s.vendor_name then reserved[rule.item_wcid]=true end
        end
        for _,note in ipairs(s.vendor_trade_notes or {}) do
         if not reserved[note.wcid] and note.unit_value>0 and note.count>0 then
-         candidates[#candidates+1]=note;total=total+note.unit_value*note.count
+         total=total+note.unit_value*note.count
+         local amount=math.min(note.count,math.ceil(deficit/note.unit_value))
+         -- A split occupies a slot until the vendor has accepted the sale.
+         if amount<note.count or amount*note.unit_value>slots*coin_stack then
+          amount=math.min(amount,note.count-1,math.floor(math.max(0,slots-1)*coin_stack/note.unit_value))
+         end
+         if amount>0 then
+          local value=amount*note.unit_value
+          candidates[#candidates+1]={note=note,amount=amount,value=value}
+          fitting_value=fitting_value+value
+         end
         end
        end
-       if total<deficit then return failed('Not enough pyreals or redeemable trade notes for '..r.item_name) end
+       if total+funds<math.max(1,math.ceil(price-.1)) then return failed('Not enough pyreals or redeemable trade notes for '..r.item_name) end
+       if funds+fitting_value<math.max(1,math.ceil(price-.1)) then return failed('Free more pack slots for trade note proceeds before buying '..r.item_name) end
        -- Prefer a denomination covering the shortfall with the least change.
        -- Otherwise redeem the largest available contribution and reassess.
        table.sort(candidates,function(a,b)
-        local ac=math.min(a.count,math.ceil(deficit/a.unit_value))*a.unit_value
-        local bc=math.min(b.count,math.ceil(deficit/b.unit_value))*b.unit_value
+        local ac,bc=a.value,b.value
         if (ac>=deficit)~=(bc>=deficit) then return ac>=deficit end
         if ac~=bc then if ac>=deficit then return ac<bc else return ac>bc end end
-        return a.id<b.id
+        local whole_a,whole_b=a.amount==a.note.count,b.amount==b.note.count
+        if whole_a~=whole_b then return whole_a end
+        return a.note.id<b.note.id
        end)
-       local note=candidates[1];local amount=math.min(note.count,math.ceil(deficit/note.unit_value))
+       local note,amount=candidates[1].note,candidates[1].amount
        note_pending={phase=amount<note.count and 'split' or 'sell',id=note.id,wcid=note.wcid,name=note.name,
-        unit_value=note.unit_value,count=amount,before=note.count,money=s.pyreals or 0,vendor=s.vendor,deadline=s.time+15,serial=s.action_serial or 0}
+        unit_value=note.unit_value,count=amount,before=note.count,money=funds,vendor=s.vendor,deadline=s.time+15,serial=s.action_serial or 0}
        if amount<note.count then
         note_pending.known={};for _,item in ipairs(inventory) do note_pending.known[item.id]=true end
         for _,item in ipairs(s.vendor_trade_notes or {}) do note_pending.known[item.id]=true end
@@ -1431,7 +1482,7 @@ local function vendor_work(s,p,inventory,option)
        end
        return {action='sell_note',vendor=s.vendor,item=note.id,count=amount,status='Redeeming '..amount..' '..note.name..' for supplies'}
       end
-      purchase_pending={wcid=r.item_wcid,name=r.item_name,expected=have+count,deadline=s.time+15,serial=s.action_serial or 0,vendor=s.vendor}
+      purchase_pending={wcid=r.item_wcid,name=r.item_name,expected=have+count,cost=check_funds and cost,money=funds,deadline=s.time+15,serial=s.action_serial or 0,vendor=s.vendor}
       return {action='buy',vendor=s.vendor,item=v.id,count=count,status='Restocking '..r.item_name..' ('..have..' / '..r.quantity..')'}
      end
      return failed('Saved restock item is not available: '..r.item_name)
@@ -1585,10 +1636,16 @@ local function fellowship_work(s,p)
 end
 
 local function craft_work(s,p,phase)
- if not p.auto_craft or not activity_ready('crafting') then return end
+ if not (p.auto_craft or p.auto_craft_ammo) then return end
  local c=s.crafting or {}
- if c.pending then return {action='craft',activity='crafting',status='Crafting '..(c.name or 'supplies')} end
- for _,v in ipairs(c.candidates or {}) do if v.phase==phase then return {action='craft',activity='crafting',recipe=v.recipe,status='Preparing '..v.name} end end
+ if c.pending then
+  if activity_ready('crafting') then return {action='craft',activity='crafting',status='Crafting '..(c.name or 'supplies')} end
+  return
+ end
+ if not p.auto_craft then return end
+ for _,v in ipairs(c.candidates or {}) do
+  if v.phase==phase and activity_ready('crafting') then return {action='craft',activity='crafting',recipe=v.recipe,status='Preparing '..v.name} end
+ end
 end
 
 local function tick(s,p)
@@ -1646,8 +1703,11 @@ local function tick(s,p)
  for _,e in ipairs(s.combat_events or {}) do if e.serial>combat_serial then
   combat_serial=e.serial
   if present[e.target] then
-   if e.unhittable then monster_blacklist[e.target]=s.time+option('monster_blacklist_seconds',120);monster_failures[e.target]=nil
+   if e.missile_rejected_distance then
+    local h=spell_health[e.target];h.rejected_distance=e.missile_rejected_distance;h.recheck_range=(e.time or s.time)+10
+   elseif e.unhittable then monster_blacklist[e.target]=s.time+option('monster_blacklist_seconds',120);monster_failures[e.target]=nil
    elseif e.hit then
+    spell_health[e.target].rejected_distance=nil
     monster_failures[e.target]=nil;ghost_attempts[e.target]=nil;ghost_hp[e.target]={time=s.time}
     if e.spell and (e.damage or 0)>0 then
      local h=spell_health[e.target];h.damage=e.damage
@@ -1686,13 +1746,41 @@ local function tick(s,p)
  -- Imported VT ApproachDistance=0 retains its stationary attack-radius mode.
  local acquisition=option('approach_range',60)
  if acquisition<=0 then acquisition=option('radius',30) end
+ local route=p.route or {}
+ local on_route=option('navigation',false) and #route>0 and (route[point] or p.loop_route or p.reverse_route)
+ local combat_setting=option('combat','off')
+ if combat_setting~='off' and not option('manual_combat',false) then combat_setting='auto' end
+ local function attack_range(rule,mode)
+  if (rule.range or 0)>0 then return rule.range end
+  return mode=='melee' and option('melee_range',2) or option('radius',30)
+ end
+ local approach_candidate
+ local function eligible(t,rule)
+  if not monster_attacks(rule,p) then return false end
+  local mode=rule.weapon==0 and 'magic' or rule.combat or combat_setting
+  local h=spell_health[t.id]
+  if not on_route and (mode=='auto' or mode=='missile') and h and h.rejected_distance and s.time<h.recheck_range
+   and t.distance>=h.rejected_distance-.25 then return false end
+  if not on_route and t.distance>attack_range(rule,'missile') then
+   if mode=='missile' then return false end
+   if mode=='auto' then
+    -- Resolve automatic weapon choice after reachable targets and corpse work.
+    if not approach_candidate or rule.priority>approach_candidate.rule.priority
+     or (rule.priority==approach_candidate.rule.priority and nearer(t,approach_candidate.target)) then
+     approach_candidate={target=t,rule=rule}
+    end
+    return false
+   end
+  end
+  return true
+ end
  local ring_count=0;local target_candidates={};local nearby_monsters=false
  for _,t in ipairs(s.targets or {}) do
   if t.distance<=acquisition and t.line_of_sight~=false and (t.health_fraction or 1)>0 then nearby_monsters=true;break end
  end
  for _,t in ipairs(s.targets or {}) do if not monster_blacklist[t.id] and t.line_of_sight~=false and t.distance>=option('minimum_range',0) and t.distance<=acquisition and not contains(p.ignore_monsters,t.name) then
   local rule=monster_rule(t,p)
-  local attacks=monster_attacks(rule,p)
+  local attacks=eligible(t,rule)
   if attacks and ring_enabled(rule) and t.distance<option('ring_range',5) then ring_count=ring_count+1 end
   local rank=rule.priority or 0
   if attacks then target_candidates[#target_candidates+1]={target=t,rule=rule,rank=rank} end
@@ -1701,7 +1789,7 @@ local function tick(s,p)
  if not target and s.nearest~=0 and s.targets==nil then
   local candidate={id=s.nearest,name='',distance=s.distance or 0,resists={}}
   local rule=monster_rule(candidate,p)
-  if monster_attacks(rule,p) then target=candidate;target_rule=rule end
+  if eligible(candidate,rule) then target=candidate;target_rule=rule end
  end
  targeting_status=string.format('Search: %.0f m. %s',acquisition,target and string.format('%s: %.1f m.',target.name or 'Target',target.distance) or 'No visible eligible monsters.')
  if not option('approach',true) then targeting_status=targeting_status..' Pursuit is off; only attacks within range.' end
@@ -1848,18 +1936,28 @@ local function tick(s,p)
   if length==0 then return end
   for _,door in ipairs(s.route_objects or {}) do
    if door.object_class==26 then
-    if door.door_open then door_attempts[door.id]=nil
-    elseif door.distance<=option('door_range',2) and s.time>=(until_time['door'..door.id] or 0) then
+    if door.door_open then door_attempts[door.id]=nil;until_time['door'..door.id]=nil
+    elseif door.distance<=option('door_range',2) then
      local x,y=world(door);local along=((x-px)*dx+(y-py)*dy)/length
      if along>=0 and along<=1 and (x-px-along*dx)^2+(y-py-along*dy)^2<2.25 then
       local attempt=door_attempts[door.id]
       -- A used door can close again. Only bound retries at the same obstruction;
       -- opening it, moving away, or returning later starts a fresh attempt.
       if not attempt or distance(s.position,attempt.position)>2 or s.time-attempt.time>30 then
-       attempt={count=0,position=s.position};door_attempts[door.id]=attempt
+       attempt={count=0,position=s.position,time=s.time};door_attempts[door.id]=attempt
+       until_time['door'..door.id]=nil
+      end
+      -- Appraisal and unlock receipts finish their own stage. Their retry
+      -- watchdog must not delay the next stage or keep walking into the door.
+      if attempt.phase=='identify' and door.door_identified~=false
+       or attempt.phase=='unlock' and (door.door_locked==false or door.door_identified==false) then
+       attempt.phase=nil;until_time['door'..door.id]=nil
+      end
+      if s.time<(until_time['door'..door.id] or 0) then
+       return {status='Waiting for route door',continue_work=true}
       end
       if door.door_identified==false then
-       attempt.ids=(attempt.ids or 0)+1;attempt.time=s.time;until_time['door'..door.id]=s.time+5
+       attempt.ids=(attempt.ids or 0)+1;attempt.time=s.time;attempt.phase='identify';until_time['door'..door.id]=s.time+5
        if attempt.ids>3 then return pause_navigation('cannot assess route door') end
        return {action='identify',item=door.id,status='Inspecting route door'}
       end
@@ -1883,8 +1981,9 @@ local function tick(s,p)
       if attempt.count>=3 then return pause_navigation('door remains closed after three attempts') end
       attempt.count=attempt.count+1;attempt.time=s.time
       until_time['door'..door.id]=s.time+5
-      if pick then return {action='apply_item',item=pick.id,target=door.id,status='Unlocking route door'} end
-      return {action='use_world',item=door.id,status='Opening route door'}
+      attempt.phase=pick and 'unlock' or 'open'
+      if pick then return {action='apply_item',item=pick.id,target=door.id,status='Unlocking route door',continue_work=true} end
+      return {action='use_world',item=door.id,status='Opening route door',continue_work=true}
      end
     end
    end
@@ -1920,8 +2019,8 @@ local function tick(s,p)
   end
   if meta.route_changed then return result(nil,'Loading route geometry') end
   local route=p.route or {};if #route==0 then return result(nil,'Record a route to begin navigation') end
-  -- Return along positions actually traversed during combat/looting. Picking
-  -- the nearest waypoint after a chase can cut across an adjacent room wall.
+  -- Keep the ordered leg and its walked detour until a shortcut is confirmed
+  -- and reached. A nearby point on a later leg could skip a portal or action.
   if route_walking then route_trail={} end
   -- Loot can be directly ahead on the leg already being followed. Once back
   -- on that same segment, continue toward its pending waypoint instead of
@@ -1933,7 +2032,28 @@ local function tick(s,p)
    local dx,dy,dz=bx-ax,by-ay,bz-az;local length=dx*dx+dy*dy+dz*dz
    local t=length>0 and ((x-ax)*dx+(y-ay)*dy+(z-az)*dz)/length or -1
    local radius=math.min(option('waypoint_radius',.8),.8)
-   if t>=0 and t<=1 and (x-ax-t*dx)^2+(y-ay-t*dy)^2+(z-az-t*dz)^2<=radius^2 then route_trail={} end
+   if t>=0 and t<=1 and (x-ax-t*dx)^2+(y-ay-t*dy)^2+(z-az-t*dz)^2<=radius^2 then
+    route_trail={};route_shortcut=nil
+   elseif s.route_shortcuts then
+    route_shortcut=route_shortcut or {}
+    if s.route_shortcut_checked then
+     route_shortcut.checked=s.position
+     route_shortcut.goal=s.route_shortcut
+    end
+    local goal=route_shortcut.goal
+    if goal then
+     if distance(s.position,goal)<=radius then route_trail={};route_shortcut=nil
+     else
+      route_returning=true
+      return {action='move',cell=goal.cell,x=goal.x,y=goal.y,z=goal.z,arrival_radius=radius,status='Rejoining route'}
+     end
+    elseif not route_shortcut.checked or distance(s.position,route_shortcut.checked)>=4 then
+     local anchor=route_trail[1]
+     route_returning=true
+     return {status='Checking route shortcut',continue_work=true,route_shortcut_cell=anchor.cell,
+      route_shortcut_x=anchor.x,route_shortcut_y=anchor.y,route_shortcut_z=anchor.z}
+    end
+   end
   end
   while #route_trail>0 do
    local back=route_trail[#route_trail]
@@ -2305,8 +2425,11 @@ local function tick(s,p)
    or recovery(6,mp,not target and math.max(option('idle_mana_threshold',0),option('mana_threshold',45)) or option('mana_threshold',45))
   if action then return action end
  end
- if recovery_pending and next(recovery_pending) then return result(nil,'Waiting for recovery result') end
- recovery_pending=nil
+ -- The native action gate above still protects an in-flight use or cast.
+ -- Once it opens, an outstanding vital update only holds recovery attempts.
+ -- Keep the receipt record while combat, route and loot decisions proceed.
+ local waiting_for_recovery=recovery_pending and next(recovery_pending)
+ if not waiting_for_recovery then recovery_pending=nil end
  local craft=craft_work(s,p,'critical');if craft then return craft end
  -- Vendor waits never outrank VT's vital recovery. Keep the route at the
  -- vendor until restocking finishes, so a later Close Vendor cannot race Buy.
@@ -2401,6 +2524,9 @@ local function tick(s,p)
  local mana_action=equipment_mana(s,p,inventory,option,assess);if mana_action then return mana_action end
  local function buffs(refresh)
  if health_critical or not activity_ready('buffs') then return end
+ -- Idle applies to ordinary maintenance too, not just the optional top-off
+ -- pass after combat. Ignored/blacklisted monsters still make an area unsafe.
+ if not forced_buff and option('idle_buff_topoff',false) and (nearby_monsters or target) then return end
  if forced_buff or option('buffing',true) then
   -- Consumable buffs require an observed enchantment, not merely UseDone.
   -- Failed uses rotate to the next item instead of consuming a whole stack.
@@ -2553,8 +2679,7 @@ local function tick(s,p)
  else other_job=nil end
  local craft=craft_work(s,p,'normal');if craft then return craft end
  local fellow=fellowship_work(s,p);if fellow then return fellow end
- local combat=activity_ready('combat') and option('combat','off') or 'off'
- if combat~='off' and not option('manual_combat',false) then combat='auto' end
+ local combat=activity_ready('combat') and combat_setting or 'off'
  activity='pets'
  if option('summon_pets',false) then
   for _,v in ipairs(inventory) do
@@ -2626,7 +2751,12 @@ local function tick(s,p)
  if corpse_pending then
   local receipt=action_receipt(s,'use',corpse_pending.serial,corpse_pending.started,corpse_pending.id)
   if s.container==corpse_pending.id then item_attempts['corpse'..corpse_pending.id]=0;corpse_pending=nil
-  elseif s.time<corpse_pending.deadline and not (receipt and (receipt.error or 0)~=0) then return result(nil,'Approaching / waiting for corpse to open')
+  elseif s.time<corpse_pending.deadline and not (receipt and (receipt.error or 0)~=0) then return loot_progress('Approaching / waiting for corpse to open')
+  elseif receipt and receipt.error==0x1d then
+   local key='corpse'..corpse_pending.id
+   item_attempts[key]=math.max(0,(item_attempts[key] or 1)-1)
+   corpses[corpse_pending.id]=s.time+.75
+   corpse_pending=nil
   else
    local key='corpse'..corpse_pending.id;local blacklisted=(item_attempts[key] or 0)>=option('corpse_attempts',30)
    corpses[corpse_pending.id]=s.time+(blacklisted and option('corpse_blacklist_seconds',200) or 10)
@@ -2637,39 +2767,60 @@ local function tick(s,p)
  -- A corpse can close/disappear with its final transfer. Confirm ownership
  -- independently of the UI container, before moving on or applying loot jobs.
    if loot_pending then
-    local present=false;for _,v in ipairs(s.contents or {}) do if s.container==loot_pending.container and v.id==loot_pending.id and v.count>=loot_pending.count then present=true end end
+    local source;for _,v in ipairs(s.contents or {}) do if s.container==loot_pending.container and v.id==loot_pending.id then source=v;break end end
+    local present=source and source.count>=loot_pending.count
     local owned,received_exact=0,false
     for _,v in ipairs(inventory) do
      if v.wcid==loot_pending.wcid then owned=owned+(v.count or 1) end
      if v.id==loot_pending.id and (v.count or 1)>=loot_pending.amount then received_exact=true end
     end
+    local key='pickup'..loot_pending.id
     if not received_exact and (present or owned<loot_pending.expected) then
-     if s.time<loot_pending.expires then return result(nil,'Waiting for loot transfer') end
-     -- A timeout does not prove full packs or lost ownership. Release this
-     -- corpse so combat/recovery continue; retry it later without flooding Use.
-     return failed('Loot transfer unconfirmed; leaving items untouched')
+     local rejected=(s.inventory_failure_serial or 0)>loot_pending.failure_serial and s.inventory_failure_item==loot_pending.id
+     -- ACE often sends TooBusy separately, followed by SaveFailed(item, 0).
+     -- Recheck ownership during the retry interval, then re-evaluate the rule and amount.
+     if rejected then loot_pending.rejection=s.inventory_failure_error or 0 end
+     if not loot_pending.retry_at then
+      if not rejected and s.time<loot_pending.expires then return loot_progress('Waiting for loot transfer') end
+      loot_pending.retry_at=s.time+.75
+     end
+     if s.time<loot_pending.retry_at then return loot_progress('Waiting to retry loot pickup') end
+     local same=source and source.count==loot_pending.count and source.wcid==loot_pending.wcid
+     -- A late split can still succeed on the same GUID. Reopen and read fresh
+     -- contents before requesting another partial stack without a rejection.
+     local refresh=not same or (loot_pending.amount<loot_pending.count and not loot_pending.rejection)
+     local defer=(item_attempts[key] or 0)>=3 or (loot_pending.rejection and loot_pending.rejection~=0 and loot_pending.rejection~=0x1d)
+     if defer then until_time[key]=s.time+30;item_attempts[key]=nil end
+     local previous=loot_pending.container
+     loot_pending=nil;loot_scan={}
+     if refresh then
+      corpses[previous]=s.time+(defer and 30 or 1)
+      if s.container==previous then return {action='close_corpse',continue_work=true,status='Loot transfer changed; rechecking corpse later'} end
+     end
+    else
+     item_attempts[key]=nil
+     if loot_pending.rule then
+      confirmed_loot_notice=string.format('Picked up %.0f x %s (rule "%s", %s).',loot_pending.amount,loot_pending.name,loot_pending.rule,loot_pending.after or 'keep')
+      loot_pending.rule=nil
+     end
+     if loot_pending.after and loot_pending.after~='keep' then
+      if #loot_jobs>=128 then return failed('Too many pending loot actions; visit a vendor') end
+      local received
+      for _,i in ipairs(inventory) do if i.wcid==loot_pending.wcid and not loot_pending.before[i.id] and (i.count or 1)==loot_pending.amount then
+       if received then return failed('Loot transfer has multiple matching new items; review inventory before continuing') end
+       received=i
+      end end
+      if not received then return failed('Loot was merged or changed; review inventory before applying a destructive rule') end
+      if loot_pending.after=='mana_source' then
+       mana_sources[received.id]={count=loot_pending.amount,wcid=loot_pending.wcid}
+      else loot_jobs[#loot_jobs+1]={id=received.id,count=loot_pending.amount,action=loot_pending.after,wcid=loot_pending.wcid} end
+     end
+     if s.container~=loot_pending.container then
+      corpses[loot_pending.container]=s.time+30
+      if loot_pending.empties then completed_corpse=loot_pending.container end
+     end
+     loot_pending=nil
     end
-    if loot_pending.rule then
-     confirmed_loot_notice=string.format('Picked up %.0f x %s (rule "%s", %s).',loot_pending.amount,loot_pending.name,loot_pending.rule,loot_pending.after or 'keep')
-     loot_pending.rule=nil
-    end
-    if loot_pending.after and loot_pending.after~='keep' then
-     if #loot_jobs>=128 then return failed('Too many pending loot actions; visit a vendor') end
-     local received
-     for _,i in ipairs(inventory) do if i.wcid==loot_pending.wcid and not loot_pending.before[i.id] and (i.count or 1)==loot_pending.amount then
-      if received then return failed('Loot transfer has multiple matching new items; review inventory before continuing') end
-      received=i
-     end end
-     if not received then return failed('Loot was merged or changed; review inventory before applying a destructive rule') end
-     if loot_pending.after=='mana_source' then
-      mana_sources[received.id]={count=loot_pending.amount,wcid=loot_pending.wcid}
-     else loot_jobs[#loot_jobs+1]={id=received.id,count=loot_pending.amount,action=loot_pending.after,wcid=loot_pending.wcid} end
-    end
-    if s.container~=loot_pending.container then
-     corpses[loot_pending.container]=s.time+30
-     if loot_pending.empties then completed_corpse=loot_pending.container end
-    end
-    loot_pending=nil
    end
  local need_mana_source=mana_source_demand(inventory,p,option)>0
  if not loot_full and option('looting',false) and (#(p.loot_rules or {})>0 or option('read_unknown_scrolls',false) or option('fill_mana_stones',false)) then
@@ -2679,7 +2830,7 @@ local function tick(s,p)
    if s.container_is_corpse==false then corpse_contents_wait=nil;return end
    if s.contents_ready==false then
     if not corpse_contents_wait or corpse_contents_wait.id~=s.container then corpse_contents_wait={id=s.container,deadline=s.time+20} end
-    if s.time<corpse_contents_wait.deadline then return result(nil,'Waiting for corpse item descriptions') end
+    if s.time<corpse_contents_wait.deadline then return loot_progress('Waiting for corpse item descriptions') end
     corpses[s.container]=s.time+30;corpse_contents_wait=nil
     return {action='close_corpse',status='Corpse contents incomplete; retrying later'}
    end
@@ -2697,6 +2848,9 @@ local function tick(s,p)
     for _,v in ipairs(inventory) do if v.object_class==42 and (v.spell or 0)>0 then carried_scrolls[v.spell]=true end end
    end
    local pending_appraisals=0
+   -- Bound in-flight work independently of the host action gate. Only requests
+   -- for this open corpse count; identified replies retire their retry state at
+   -- the start of the callback. Unanswered IDs retry at most three times.
    for _,item in ipairs(contents) do if not item.identified and s.time<(until_time['id'..item.id] or 0) then pending_appraisals=pending_appraisals+1 end end
    local function progress()
     local r=result(nil,'Checking loot rules: item '..loot_scan.item..'/'..#contents..', rule '..loot_scan.rule..'/'..#rules)
@@ -2715,6 +2869,7 @@ local function tick(s,p)
       item_rules={{action='keep',name=item.name,name_mode='exact',keep_up_to=p.mana_stone_loot_count,count_by_name=true,label='Mana stone supplies'}};break
      end end
     end
+    if s.time<(until_time['pickup'..item.id] or 0) then item_rules={};resolved=false end
     while loot_scan.rule<=#item_rules do
      local rule=item_rules[loot_scan.rule]
      if not workavailable() then return progress() end
@@ -2729,10 +2884,11 @@ local function tick(s,p)
       -- VT's ID queue advances while earlier replies are pending. Preserve
       -- first-match rule order for this item, but keep examining other items.
       loot_scan.waiting=true;resolved=false
-      if pending_appraisals<4 and s.time>=(until_time[key] or 0) then
-       item_attempts[key]=(item_attempts[key] or 0)+1;until_time[key]=s.time+10
+      if pending_appraisals<8 and s.time>=(until_time[key] or 0) then
+       item_attempts[key]=(item_attempts[key] or 0)+1;until_time[key]=s.time+5
        loot_scan.item=loot_scan.item+1;loot_scan.rule=1
-       return {action='identify',item=item.id,status='Inspecting '..item.name..' for loot rule'}
+       if loot_scan.item>#contents then loot_scan={} end
+       return {action='identify',item=item.id,pipeline=true,continue_work=true,status='Inspecting '..item.name..' for loot rule'}
       end
       break
      elseif match then
@@ -2742,8 +2898,7 @@ local function tick(s,p)
       if rule.action~='skip' and amount>0 then
        local before={};for _,v in ipairs(inventory) do before[v.id]=true end
        local match_label=(rule.label or 'Matching rule')..(recipient and (' · for '..recipient) or '')
-       loot_scan={};loot_pending={container=s.container,empties=#contents==1 and amount==item.count,before=before,amount=amount,id=item.id,count=item.count,wcid=item.wcid,expected=(owned[item.wcid] or 0)+amount,expires=s.time+10,after=rule.action,name=item.name or 'Item',rule=match_label}
-       return {action='loot',item=item.id,amount=amount,status='Looting '..item.name..' ('..match_label..')'}
+       return request_pickup(s,item,amount,owned,before,rule.action,match_label,'Looting '..item.name..' ('..match_label..')')
       end
       break
      end
@@ -2756,21 +2911,25 @@ local function tick(s,p)
      if not item.identified then
       local key='id'..item.id;loot_scan.waiting=true
       if (item_attempts[key] or 0)>=3 and s.time>=(until_time[key] or 0) then return failed('Unable to appraise mana-source loot') end
-      if pending_appraisals<4 and s.time>=(until_time[key] or 0) then
-       item_attempts[key]=(item_attempts[key] or 0)+1;until_time[key]=s.time+10
+      if pending_appraisals<8 and s.time>=(until_time[key] or 0) then
+       item_attempts[key]=(item_attempts[key] or 0)+1;until_time[key]=s.time+5
        loot_scan.item=loot_scan.item+1;loot_scan.rule=1
-       return {action='identify',item=item.id,status='Inspecting '..item.name..' for mana stone filling'}
+       if loot_scan.item>#contents then loot_scan={} end
+       return {action='identify',item=item.id,pipeline=true,continue_work=true,status='Inspecting '..item.name..' for mana stone filling'}
       end
      elseif mana_source_candidate(item,p,option) then
       local before={};for _,v in ipairs(inventory) do before[v.id]=true end
-      loot_scan={};loot_pending={container=s.container,empties=#contents==1 and item.count==1,before=before,amount=1,id=item.id,count=item.count,wcid=item.wcid,expected=(owned[item.wcid] or 0)+1,expires=s.time+10,after='mana_source'}
-      return {action='loot',item=item.id,amount=1,status='Looting '..item.name..' to fill an empty mana stone'}
+      return request_pickup(s,item,1,owned,before,'mana_source',nil,'Looting '..item.name..' to fill an empty mana stone')
      end
     end
     loot_scan.item=loot_scan.item+1;loot_scan.rule=1
    end
    local waiting=loot_scan.waiting;loot_scan={}
    if waiting then return result(nil,'Waiting for loot appraisal') end
+   for _,item in ipairs(contents) do
+    local retry=until_time['pickup'..item.id]
+    if retry and retry>s.time then corpses[s.container]=retry;return {action='close_corpse',continue_work=true,status='Returning later for rejected loot'} end
+   end
    corpses[s.container]=s.time+300;return {action='close_corpse',completed=true,continue_work=true,status='Loot complete'}
   end
  end
@@ -2903,8 +3062,8 @@ local function tick(s,p)
  -- must wait until all corpses are emptied. Nearby living monsters retain
  -- combat stance even when combat is disabled or loot priority is enabled.
  local idle=idle_stance();if idle then return idle end
- if option('loot_priority',false) then local action=loot();if action then return action end end
- if option('nav_priority',false) then
+ if option('loot_priority',false) or (not target and approach_candidate) then local action=loot();if action then return action end end
+ if option('nav_priority',false) and (on_route or (p.follow_name or '')~='' or (p.follow_id or 0)~=0) then
   -- Keep clear-area looting from being starved by a continuous route, without
   -- implicitly enabling LootPriorityBoost while a combat target is present.
   if not target or combat=='off' then local action=loot();if action then return action end end
@@ -2933,7 +3092,7 @@ local function tick(s,p)
   local candidate={};for k,value in pairs(v) do candidate[k]=value end
   candidate.item=item;candidate.source_kind=kind;best_debuffs[v.category]=candidate
  end
- if target and combat~='off' then
+ if (target or approach_candidate) and combat~='off' then
  for _,v in ipairs(spell_groups.offense) do
   if element(v)~=0 and not v.beneficial and v.category~=636 and v.category~=637 and v.category~=638 then
    local key=tostring(v.category)..':'..tostring(band(v.flags,0x1000))
@@ -3005,6 +3164,15 @@ local function tick(s,p)
   end
   return false
  end
+ local bundle_candidates={}
+ if p.auto_craft_ammo then
+  for _,v in ipairs((s.crafting or {}).candidates or {}) do
+   if v.phase=='ammunition' then
+    local list=bundle_candidates[v.ammo_type] or {};bundle_candidates[v.ammo_type]=list;list[#list+1]=v
+   end
+  end
+ end
+ local ammo_minimum=math.max(1,math.min(1000,tonumber(p.craft_ammo_minimum) or 25))
  local function combat_plan(target,target_rule)
   local target_combat=target_rule and target_rule.combat or combat
   local requested=target_rule and target_rule.weapon
@@ -3130,22 +3298,40 @@ local function tick(s,p)
    local key=tostring(v.ammo_type)..':'..tostring(requested or 0)..':'..tostring(base_damage)
    if ammo_cache[key] then return table.unpack(ammo_cache[key]) end
    local best_ammo,best_rank,best_e,unknown
+   local counts={}
+   local function mask_for(a) return a.damage_type==0x10000000 and base_damage or a.damage_type or 0 end
    for _,a in ipairs(ammo_by_kind[v.ammo_type] or {}) do
-    if not equipment_known(a) then unknown=a
-    elseif a.can_wield then
-     -- Prismatic (retail Base bit) inherits the launcher's damage, not the
-     -- monster's preferred element. A neutral bow still fires piercing prisms.
-     local mask=a.damage_type==0x10000000 and base_damage or a.damage_type
-     if not requested or requested==0 or band(mask,requested)~=0 then
-      local e=requested and requested~=0 and requested or preferred_damage(target,mask)
-      local rank={element_preference(target,e),(a.damage or 0)*resistance(target,e),a.equipped and 1 or 0}
-      if better(rank,best_rank) then best_ammo=a;best_rank=rank;best_e=e end
+    if a.ammo_available~=false and (a.count or 1)>0 then
+     if not equipment_known(a) then unknown=a
+     elseif a.can_wield then
+      -- Prismatic ammunition inherits the launcher's damage. A neutral bow
+      -- still fires piercing prisms against an elemental weakness.
+      local mask=mask_for(a)
+      counts[mask]=(counts[mask] or 0)+(a.count or 1)
+      if not requested or band(mask,requested)~=0 then
+       local e=requested or preferred_damage(target,mask)
+       local rank={element_preference(target,e),(a.damage or 0)*resistance(target,e),a.equipped and 1 or 0}
+       if better(rank,best_rank) then best_ammo=a;best_rank=rank;best_e=e end
+      end
      end
     end
    end
-   ammo_cache[key]={best_ammo or false,best_e or 0,unknown or false}
-   return best_ammo,best_e,unknown
+   local craft,craft_rank,craft_e
+   if not unknown then for _,recipe in ipairs(bundle_candidates[v.ammo_type] or {}) do
+    local mask=mask_for(recipe)
+    local desired=requested or best_e
+    local e=desired or preferred_damage(target,mask)
+    if e~=0 and band(mask,e)~=0 then
+     local count=0
+     for damage,total in pairs(counts) do if band(damage,e)~=0 then count=count+total end end
+     local rank={element_preference(target,e),resistance(target,e),recipe.quality or 0}
+     if count<ammo_minimum and better(rank,craft_rank) then craft,craft_rank,craft_e=recipe,rank,e end
+    end
+   end end
+   ammo_cache[key]={best_ammo or false,best_e or 0,unknown or false,craft or false,craft_e or 0}
+   return table.unpack(ammo_cache[key])
   end
+  local planned_craft,fallback_craft,fallback_rank
   for _,v in ipairs(combat_inventory) do
    local melee=band(v.type,1)~=0;local missile=band(v.type,0x100)~=0 and band(v.slots,0x800000)==0;local caster=band(v.type,0x8000)~=0
    local allowed=explicit and v.id==explicit.id or (not explicit or strict_damage) and weapon_allowed(v)
@@ -3170,7 +3356,7 @@ local function tick(s,p)
     local e=strict_damage and damage_override or rend~=0 and rend or preferred_damage(target,damage)
     if not strict_damage and not caster and not launcher and band(damage,e)==0 then e=preferred_damage(target,damage) end
     local spells=initial_spells
-    local ammo,unknown
+    local ammo,unknown,craft,craft_e
     if caster then
      if not strict_damage and rend==0 and damage==0 then e=casting_attack and element(casting_attack) or 0 end
      -- A deliberately selected spell remains authoritative. Otherwise an
@@ -3183,7 +3369,7 @@ local function tick(s,p)
      end
     elseif launcher then
      local requested=strict_damage and damage_override or rend~=0 and rend or nil
-     ammo,e,unknown=ammunition(v,requested)
+     ammo,e,unknown,craft,craft_e=ammunition(v,requested)
      unassessed_ammo=unknown or unassessed_ammo
     end
     local resist=resistance(target,e)
@@ -3205,7 +3391,13 @@ local function tick(s,p)
     local requested=explicit and v.id==explicit.id or not explicit and melee and main_hand>0 and v.id==main_hand or false
     local rank={requested and 1 or 0,tier(v,e,rend,bonus,launcher,caster),element_preference(target,e),bonus,skill,value,
      v.equipped and band(v.equipped_slot,0x200000)==0 and 1 or 0}
-    if value>=0 and better(rank,best) then weapon=v;best=rank;best_spells=spells;best_ammo=ammo;best_element=e end
+    if value>=0 and better(rank,best) then
+     weapon=v;best=rank;best_spells=spells;best_ammo=ammo;best_element=e;planned_craft=craft
+    elseif value<0 and craft then
+     local craft_rank={requested and 1 or 0,tier(v,craft_e,rend,bonus,true,false),
+      element_preference(target,craft_e),bonus,skill,craft.quality or 0,v.equipped and 1 or 0}
+     if better(craft_rank,fallback_rank) then fallback_craft,fallback_rank=craft,craft_rank end
+    end
    end
   end
   if best_spells then attack=best_spells.attack;dot_attack=best_spells.dot;casting_attack=best_spells.casting end
@@ -3215,6 +3407,7 @@ local function tick(s,p)
   local confirmed=effect_index[target.id] or {}
   local needs=missing_debuff(target,categories)
   return {attack=attack,dot_only=not attack and dot_attack~=nil,missing_attack=usable_caster and not casting_attack and (target_combat=='auto' or target_combat=='magic'),weapon=weapon,unassessed=unassessed,unassessed_ammo=unassessed_ammo,mode=mode,categories=categories,confirmed=confirmed,needs=needs,damage=damage_override,attack_element=best_element,ammo=best_ammo,priority=tier,
+   craft_ammo=(weapon and planned_craft) or (not weapon and fallback_craft),
    blocked_reason=blocked and ((blocked.name or tostring(blocked.id))..': '..blocked_reason) or nil}
  end
  -- Keep an in-flight debuff on its recipient until the server answers. A new
@@ -3261,17 +3454,33 @@ local function tick(s,p)
   end
   debuff_scan=nil
  else debuff_scan=nil end
+ local plan
+ if not target and approach_candidate and combat~='off' then
+  local candidate=approach_candidate
+  plan=combat_plan(candidate.target,candidate.rule)
+  if plan.mode=='melee' or plan.mode=='magic' then
+   target=candidate.target;target_rule=candidate.rule
+  end
+ end
  if target and combat~='off' then
-  locked_target=target.id
+  -- A distant automatic loadout being considered for pursuit has no live attack to cancel.
+  if not plan then locked_target=target.id end
   if not target.identified and not target.appraisal_recent and s.targets and s.time>=(until_time['id'..target.id] or 0) then
    until_time['id'..target.id]=s.time+30;return {action='identify',item=target.id,status='Assessing '..target.name,continue_work=true} end
-  local plan=combat_plan(target,target_rule)
+  plan=plan or combat_plan(target,target_rule)
+  if plan.craft_ammo and monster_damage_attacks(target_rule or {},p) and activity_ready('crafting') then
+   return {action='craft',activity='crafting',phase='ammunition',recipe=plan.craft_ammo.recipe,
+    status='Preparing '..plan.craft_ammo.name,continue_work=true}
+  end
   local attack,weapon,mode,damage_override=plan.attack,plan.weapon,plan.mode,plan.damage
   local categories,confirmed=plan.categories,plan.confirmed
   local missing_attack_status='No usable attack spell; check learned spells, skill buffer, components, selected element and enabled Void curses/rings'
   for _,category in ipairs(categories) do
    local spell=best_debuffs[category]
    if not spell then if not option('debuff_fallback',false) then return failed(plan.missing_attack and monster_damage_attacks(target_rule or {},p) and missing_attack_status or 'Required debuff unavailable; check learned spells, components, debuff items and activation requirements') end
+   elseif not on_route and mode=='missile' and spell.source_kind=='proc' and band(spell.item.type,1)~=0
+    and target.distance>option('melee_range',2) then
+    -- A melee proc cannot be applied from this firing position. Use the ranged attack.
    elseif (confirmed[category] or 0)<spell.power then
     local key='debuff'..target.id..':'..category
     if (item_attempts[key] or 0)>=3 then if not option('debuff_fallback',false) then return failed('Debuff resisted or unconfirmed after three attempts') end
@@ -3364,10 +3573,9 @@ local function tick(s,p)
    if not plan.ammo then return failed('No usable ammunition for this weapon') end
    if not plan.ammo.equipped then return equip(plan.ammo) end
   end
-  local range=mode=='melee' and option('melee_range',2) or option('radius',30)
-  if target_rule and (target_rule.range or 0)>0 then range=target_rule.range end
+  local range=attack_range(target_rule,mode)
   if target.distance>range then
-   if target.distance<=option('approach_range',60) and option('approach',true) and target.cell then
+   if (on_route or mode~='missile') and target.distance<=option('approach_range',60) and option('approach',true) and target.cell then
     return {action='move',target=target.id,cell=target.cell,x=target.x,y=target.y,z=target.z,status='Approaching '..(target.name or 'target')}
    end
   elseif mode=='magic' and attack then
@@ -3513,7 +3721,7 @@ local function tick(s,p)
  if target and option('combat','off')~='off' and activity_pauses.combat and activity_pause_reasons.combat then
   return result(nil,'Combat paused: '..activity_pause_reasons.combat..'. Retrying in '..math.max(1,math.ceil(activity_pauses.combat-s.time))..' seconds')
  end
- return result(nil,navigation_paused or (meta.pending and 'Waiting for meta interaction') or (route_pending and (route_pending.kind=='pause' and 'Pausing on route' or 'Waiting for route action')) or (health_critical and 'Health critical; recovery unavailable, UCM remains active') or (loot_full and 'Looting paused: inventory full; other activities remain active') or 'Ready - waiting for enabled activities')
+ return result(nil,navigation_paused or (meta.pending and 'Waiting for meta interaction') or (route_pending and (route_pending.kind=='pause' and 'Pausing on route' or 'Waiting for route action')) or (waiting_for_recovery and 'Waiting for recovery result') or (health_critical and 'Health critical; recovery unavailable, UCM remains active') or (loot_full and 'Looting paused: inventory full; other activities remain active') or 'Ready - waiting for enabled activities')
 end
 
 local function pause_activity(s,name,reason)
@@ -3674,9 +3882,17 @@ local function run(s,p)
   end
  else follow_path={};follow_target=nil end
  local route=effective.route or {}
+ local edit_revision=p.route_position_revision or 0
+ if route_position_revision~=edit_revision then
+  if route_position_revision~=nil then
+   route_shortcut=nil;route_join_scan=nil;route_blocks=0
+   if meta.route and p.route_position_sync then meta.route.route=p.route;effective.route=p.route;route=p.route or {} end
+  end
+  route_position_revision=edit_revision
+ end
  local route_changed=route_teleport~=s.teleport_sequence or route_revision~=(effective.vt_revision or 0)
  if not effective.navigation or route_changed then
-  route_trail={};route_returning=false;route_walking=false
+  route_trail={};route_returning=false;route_walking=false;route_shortcut=nil
  end
  if route_teleport~=s.teleport_sequence or route_revision~=(effective.vt_revision or 0) then route_blocks=0 end
  route_teleport=s.teleport_sequence;route_revision=effective.vt_revision or 0
@@ -3685,6 +3901,7 @@ local function run(s,p)
   -- Keep that departure position too; join-pending must not erase a chase.
   if route_walking or (#route_trail==0 and not route_returning) then
    route_trail={{cell=s.position.cell,x=s.position.x,y=s.position.y,z=s.position.z}}
+   route_shortcut=nil
   elseif not route_returning and #route_trail>0 then
    -- A delayed combat/loot acknowledgment can span more than 15m of ordinary
    -- travel. Only an actual teleport/revision invalidates the return trail.
@@ -3720,7 +3937,9 @@ local function run(s,p)
   if effective.navigation then
    route_blocks=route_blocks+1
    if route_blocks>2 then return pause_navigation('route obstructed after two recovery attempts') end
-   if route_returning then return pause_navigation('return path is blocked') end
+   if route_shortcut and route_shortcut.goal then
+    route_shortcut.goal=nil;route_shortcut.checked=s.position
+   elseif route_returning then return pause_navigation('return path is blocked') end
   end
   if locked_target then monster_blacklist[locked_target]=s.time+30;locked_target=nil end
   if #route_trail==0 then route_join_pending=true;route_join_scan=nil end
@@ -3732,15 +3951,21 @@ local function run(s,p)
  if not intent and meta.route_changed then intent=result(nil,'Navigation route updated') end
  if intent then
   intent.services_profile={}
-  for _,key in ipairs({'auto_craft','auto_fellowship','craft_confirm','assist_items','buff_items','craft_targets','craft_health_kits','craft_health_food','craft_stamina_kits','craft_stamina_food','craft_mana_kits','craft_mana_food'}) do if effective.auto_craft then intent.services_profile[key]=effective[key] end end
+  for _,key in ipairs({'craft_confirm','craft_ammo_minimum','assist_items','buff_items','craft_targets','craft_health_kits','craft_health_food','craft_stamina_kits','craft_stamina_food','craft_mana_kits','craft_mana_food'}) do
+   if effective.auto_craft or effective.auto_craft_ammo then intent.services_profile[key]=effective[key] end
+  end
   intent.services_profile.random_helper_buffs=effective.random_helper_buffs==true
   intent.services_profile.grenade_catalog=effective.grenade_catalog
   intent.services_profile.assist_items=effective.assist_items
-  intent.services_profile.auto_craft=effective.auto_craft==true;intent.services_profile.auto_fellowship=effective.auto_fellowship==true
+  intent.services_profile.auto_craft=effective.auto_craft==true;intent.services_profile.auto_craft_ammo=effective.auto_craft_ammo==true
+  intent.services_profile.auto_fellowship=effective.auto_fellowship==true
   if fellow_manager then intent.fellowship_status=intent.fellowship_status or fellow_manager.status end
   intent.targeting_status=targeting_status
   route_walking=intent.status and (intent.status:sub(1,9)=='Waypoint ' or intent.status=='Route complete') or false
-  if intent.status~='Returning to route' then route_returning=false end
+  if intent.status~='Returning to route' and intent.status~='Rejoining route' and intent.status~='Checking route shortcut' then
+   if route_shortcut and route_shortcut.goal then route_shortcut=nil end
+   route_returning=false
+  end
   if intent.action=='cast' then intent.fast_cast=effective.fast_cast_buffs~=false end
   if intent.action=='cast' or intent.action=='cast_item' then intent.cast_jiggle=effective.cast_jiggle==true;intent.jump_out_wand=effective.jump_out_wand==true end
   intent.helper_updates=effective.recovery~=false and ((effective.helper_health_threshold or 0)>0 or (effective.helper_stamina_threshold or 0)>0 or (effective.helper_mana_threshold or 0)>0)
@@ -3774,7 +3999,7 @@ return function(s,p)
   if meta.entered then meta.entered=s.time end
   entered=s.time;locked_target=nil;route_blocks=0;blocked_serial=nil
   route_join_pending=true;route_join_scan=nil
-  route_trail={};route_returning=false;route_walking=false
+  route_trail={};route_returning=false;route_walking=false;route_shortcut=nil
   local loads={}
   if meta.profile_load and (p.vt_revision or 0)==meta.profile_revision then loads[#loads+1]=meta.profile_load end
   for _,command in ipairs(meta.queue) do if command.op=='load' then loads[#loads+1]=command end end
@@ -3809,7 +4034,7 @@ return function(s,p)
    intent=pause_activity(s,intent.activity,intent.status)
    -- Isolating a failed combat/recovery action must not discard a meta's
    -- already-decided route update (especially an empty route) or live status.
-   for _,key in ipairs({'runtime_route','runtime_route_profile','runtime_loop_route','runtime_reverse_route','meta_state','meta_status','route_point','route_join_pending','route_track_movement','targeting_status','helper_updates'}) do
+   for _,key in ipairs({'runtime_route','runtime_route_profile','runtime_loop_route','runtime_reverse_route','meta_state','meta_status','route_point','route_join_pending','route_track_movement','targeting_status','helper_updates','services_profile'}) do
     if original[key]~=nil then intent[key]=original[key] end
    end
   end

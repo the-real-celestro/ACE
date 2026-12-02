@@ -54,6 +54,8 @@ DECLARE_MULTICAST_DELEGATE_OneParam(FACEOnApproachVendor, int32 /*VendorGuid*/);
 DECLARE_MULTICAST_DELEGATE_OneParam(FACEOnTradeEvent, int32 /*EventType*/);
 DECLARE_MULTICAST_DELEGATE(FACEOnCharacterTitlesChanged);
 DECLARE_MULTICAST_DELEGATE_OneParam(FACEOnUseDone, uint32 /*WeenieError*/);
+DECLARE_MULTICAST_DELEGATE_OneParam(FACEOnAttackDone, uint32 /*WeenieError*/);
+DECLARE_MULTICAST_DELEGATE(FACEOnInventoryStateChanged);
 DECLARE_MULTICAST_DELEGATE_TwoParams(FACEOnSpellCastRequested, int32 /*SpellId*/, int32 /*TargetGuid*/);
 DECLARE_MULTICAST_DELEGATE_TwoParams(FACEOnItemUseRequested, int32 /*SourceGuid*/, int32 /*TargetGuid*/);
 DECLARE_MULTICAST_DELEGATE_OneParam(FACEOnMoveToFailed, uint32 /*WeenieError*/);
@@ -79,6 +81,7 @@ DECLARE_MULTICAST_DELEGATE_FourParams(FACEOnCombatFeedback, const FString&, int3
 class ACECLIENT_API FACESession : public TSharedFromThis<FACESession>
 {
     friend class FACEPluginWorldPlateTest;
+    friend class FACEPluginWindowTest;
     friend class FACEFoundryTest;
 	friend class FACERetailLogoutTest;
 	friend class FACECollisionSizingTest;
@@ -109,6 +112,8 @@ class ACECLIENT_API FACESession : public TSharedFromThis<FACESession>
     friend class FACEPluginCompanionTest;
     friend class FACEThirdEyeTest;
     friend class FACEPluginPublicAPITest;
+    friend class FACEPluginClientMessagingTest;
+    friend class FACEFrontendFrameLimitTest;
 	friend class FACEItemToolsTest;
     friend class FACEAutoCraftTest;
     friend class FACELedgerTest;
@@ -119,6 +124,7 @@ class ACECLIENT_API FACESession : public TSharedFromThis<FACESession>
 	friend class FACEInteractionRecoveryTest;
 	friend class FACEVRRenderReplicationTest;
 	friend class FACEVRRigTest;
+	friend class FACEVRMenuRecenterTest;
     friend class FACEMobileTouchTest;
 	friend class FACESpellDataRevisionTest;
 	friend class FACESalvageTest;
@@ -169,6 +175,7 @@ class ACECLIENT_API FACESession : public TSharedFromThis<FACESession>
 	friend class FACELoginHandshakeTest;
 	friend class FACEGDLEInteractionTransportTest;
 	friend class FACERetailNetworkWeatherTest;
+	friend class FACELegionsSkyTest;
 	friend class FACERetailWorldEntryTest;
 	friend class FACEPortalDropTest;
 	friend class FACEPortalMotionTest;
@@ -196,6 +203,7 @@ class ACECLIENT_API FACESession : public TSharedFromThis<FACESession>
 	friend class FACERetailAugmentationStatsTest;
 	friend class FACEAugmentationTest;
 	friend class FACERetailInventoryOrderTest;
+	friend class FACENPCStackExchangeTest;
 	friend class FACEClosedContainerLifetimeTest;
 	friend class FACEEquippedLookupTest;
 	friend class FACEInventoryUICostTest;
@@ -249,6 +257,8 @@ public:
 	FACEOnTradeEvent OnTradeEvent;
 	FACEOnCharacterTitlesChanged OnCharacterTitlesChanged;
 	FACEOnUseDone OnUseDone;
+	FACEOnAttackDone OnAttackDone;
+	FACEOnInventoryStateChanged OnInventoryStateChanged;
 	FACEOnSpellCastRequested OnSpellCastRequested;
 	FACEOnItemUseRequested OnItemUseRequested;
 	FACEOnMoveToFailed OnMoveToFailed;
@@ -321,6 +331,8 @@ public:
 	uint16 GetForcePositionSeq() const { return ForcePositionSeq; }
 	const FString& GetAccountName() const { return AccountName; }
 	const FString& GetServerName() const { return ServerName; }
+	/** Non-secret endpoint identity for same-server local client channels. */
+	FString GetClientChannelScope() const { return Creds.Host.TrimStartAndEnd().ToLower()+TEXT(":")+FString::FromInt(Creds.Port)+TEXT("/")+ServerName; }
 	const TMap<int32, FACEWorldObject>& GetWorldObjects() const { return WorldObjects; }
 	bool GetWorldObject(int32 Guid, FACEWorldObject& Out) const;
 	const FACEPlayerVitals& GetPlayerVitals() const { return PlayerVitals; }
@@ -381,6 +393,8 @@ public:
 	/** Same ordered pack IDs as GetPlayerPacks; query afresh after session changes. */
 	void GetPlayerPackGuids(TArray<int32>& Out) const;
 	void GetContainerPackGuids(int32 ContainerGuid, TArray<int32>& Out) const;
+	int32 CountContainerSlots(int32 ContainerGuid, bool bPackSlots, int32 Exclude = 0) const;
+	bool HasRoomForInventoryMove(const FACEWorldObject& Item, const FACEWorldObject& Destination, int32 Amount) const;
 
 	/** GameAction Talk (0x0015) — local chat / @commands. */
 	void SendTalk(const FString& Message);
@@ -454,9 +468,11 @@ public:
 	void SendEmote(const FString& EmoteText);
 
 	/** GameAction PutItemInContainer (0x0019) — drag & drop into a pack (Placement = slot index). */
-	void SendPutItemInContainer(int32 ItemGuid, int32 ContainerGuid, int32 Placement);
+	void SendPutItemInContainer(int32 ItemGuid, int32 ContainerGuid, int32 Placement, bool bAutoMerge = true);
 	/** Retail auto-merge: first destination stack that can hold the entire selected amount. */
-	int32 FindContainerMergeTarget(int32 ItemGuid, int32 ContainerGuid, int32 Amount) const;
+	int32 FindContainerMergeTarget(int32 ItemGuid, int32 ContainerGuid, int32 Amount, bool bIncludeSourcePack = false) const;
+	/** Stack capacity still available after accounting for outstanding merge requests. */
+	int32 AvailableMergeAmount(const FACEWorldObject& Source, const FACEWorldObject& Target) const;
 
 	/** GameAction StackableMerge (0x0054) — combine stackables by guid (amount of From into To). */
 	void SendStackableMerge(int32 MergeFromGuid, int32 MergeToGuid, int32 Amount);
@@ -539,6 +555,7 @@ public:
 	float GetVendorSellRate() const { return VendorSellRate; }
 	FString GetVendorCurrencyName() const { return VendorCurrencyName; }
 	int32 GetVendorCurrencyCount() const;
+	bool HasPendingVendorCurrencyPurchase() const { return PendingVendorCurrencyCost > 0; }
 	bool VendorUsesPyreals() const { return VendorCurrencyWeenie == 0; }
 	/** Retail UI reads CoinValue (20), not custom bank qualities or inferred coin stacks. */
 	int32 GetVendorPurchaseFunds() const { return VendorUsesPyreals() ? FMath::Max(0, PlayerVitals.StatQualityInts.FindRef(20)) : GetVendorCurrencyCount(); }
@@ -700,6 +717,8 @@ public:
 
 	/** GameAction TargetedMissileAttack (0x000A) — target, AttackHeight, accuracy 0..1. */
 	void SendTargetedMissileAttack(int32 TargetGuid, uint32 AttackHeight, float AccuracyLevel);
+	bool IsMissileMovementBlocked() const;
+	void SetLocalMissileTravel(bool bTravel) { bLocalMissileTravel = bTravel; }
 
 	/** Cast a known spell — targeted if TargetGuid != 0, else untargeted. */
 	void SendCastSpell(int32 SpellId, int32 TargetGuid = 0);
@@ -708,6 +727,7 @@ public:
 	bool SupportsUniformVRMovement() const { return bLocalVRFeedback && (VRCapabilities & 262144u) != 0; }
 	double LastVRPoseSent = -100.;
 	bool SendVRPose(FACEVRPose Pose);
+	void EndVRPoseStream();
 	bool SupportsVRDrops() const { return (VRCapabilities & 1024u) != 0; }
 	bool SendVRDrop(uint32 Cell, int32 Item, int32 SplitAmount, const FVector& OriginAc);
 	bool GetVRPose(int32 Guid, FACEVRPose& Pose) const;
@@ -770,6 +790,7 @@ private:
 		uint16 Count = 0;
 		uint16 Queue = 0;
 		TMap<uint16, TArray<uint8>> Parts;
+		double FirstReceivedAt = 0.;
 		int32 Bytes = 0;
 	};
 	struct FEphemeralMessage
@@ -787,7 +808,7 @@ private:
 	void HandleDatagram(const uint8* Data, int32 Size, bool bFromS2CSocket);
 
 	void HandleConnectRequest(FACEBinaryReader& Body);
-	void HandleGameMessage(const TArray<uint8>& MessageBytes);
+	void HandleGameMessage(const TArray<uint8>& MessageBytes, double ReceivedAt = FPlatformTime::Seconds());
 	void HandleCharacterList(FACEBinaryReader& Reader);
 	friend class FACECharacterManagementTest;
 	bool BuildCharacterMutation(int32 CharacterId, bool bRestore, TArray<uint8>& Payload) const;
@@ -804,6 +825,9 @@ private:
 	void HandleUpdatePosition(FACEBinaryReader& Reader);
 	void HandlePositionQuality(FACEBinaryReader& Reader, bool bPublic);
 	void HandleUpdateMotion(FACEBinaryReader& Reader);
+	static bool DecodeMotionBody(FACEBinaryReader& Reader, const FACEPosition* Origin, bool bLocalPlayer,
+		uint16& ActionStamp, bool& bHaveActionStamp, FACEObjectMotionState& Motion);
+	void ApplyReceivedMotion(int32 Guid, FACEObjectMotionState& Motion, uint16 ActionStamp, bool bHaveActionStamp);
 	void HandleVectorUpdate(FACEBinaryReader& Reader);
 	void HandleSetState(FACEBinaryReader& Reader);
 	void HandlePlayerCreate(FACEBinaryReader& Reader);
@@ -831,8 +855,8 @@ private:
 	void ReplayObjectPhysicsEvents(int32 Guid);
 	void HandleSound(FACEBinaryReader& Reader);
 	void HandlePlayerTeleport(FACEBinaryReader& Reader);
-	void ApplyVRWorldSnapshot(FACEBinaryReader& Reader);
-	void HandleVRPose(FACEBinaryReader& Reader);
+	bool ApplyVRWorldSnapshot(FACEBinaryReader& Reader, uint32 TrailerBytes);
+	void HandleVRPose(FACEBinaryReader& Reader, double ReceivedAt);
 	void SendVRSubscriptions();
 	void HandleHealthFeedback(FACEBinaryReader& Reader);
 	void HandleVRRecovery(FACEBinaryReader& Reader);
@@ -845,7 +869,7 @@ private:
 	void HandleSoulEmote(FACEBinaryReader& Reader);
 	void HandleTurbineChat(FACEBinaryReader& Reader);
 	void HandleSetTurbineChatChannels(FACEBinaryReader& Reader);
-	void HandleGameEvent(FACEBinaryReader& Reader);
+	void HandleGameEvent(FACEBinaryReader& Reader, double ReceivedAt = FPlatformTime::Seconds());
 	void HandleCombatVictimNotification(FACEBinaryReader& Reader);
 	void HandleCombatKillerNotification(FACEBinaryReader& Reader);
 	void HandleCombatAttackerNotification(FACEBinaryReader& Reader);
@@ -940,6 +964,7 @@ private:
 	void HandleInventoryRemoveObject(FACEBinaryReader& Reader);
 	void HandleSetStackSize(FACEBinaryReader& Reader);
 	void HandleInventoryPutObjInContainer(FACEBinaryReader& Reader);
+	void ApplyInventoryContainment(int32 ItemGuid, int32 ContainerGuid, int32 Placement, int32 ContainerType);
 	void HandleWieldItem(FACEBinaryReader& Reader);
 	void HandleInventoryPutObjIn3D(FACEBinaryReader& Reader);
 	void HandlePickupEvent(FACEBinaryReader& Reader);
@@ -960,6 +985,18 @@ private:
 	void RemoveInventoryObject(int32 ItemGuid);
 	int32 PendingEquipmentGuid = 0;
 	TMap<int32,double> PendingInventoryTransfers;
+	struct FPendingStackMerge
+	{
+		int32 Source, Target, Amount, TargetAfter;
+		double ExpiresAt;
+	};
+	TArray<FPendingStackMerge> PendingStackMerges;
+	int32 StackCountWithPendingMerges(const FACEWorldObject& Target) const;
+	void ConfirmStackCount(int32 Target, int32 Count);
+	void RejectStackMerge(int32 ItemGuid);
+	// Diagnostics only; never predict consumption or keep an item owned locally.
+	TMap<int32, double> RecentGiveRequests;
+	void LogGiveUpdate(int32 ItemGuid, const TCHAR* Receipt, int32 StackSize, int32 ContainerGuid);
 	uint32 PendingEquipmentCombatMode = 0;
 	bool bPendingEquipmentWieldSent = false;
 	int64 PendingEquipmentLocation = 0;
@@ -973,6 +1010,7 @@ private:
 	void RemoveFromContainerLists(int32 ItemGuid);
 	/** Side-pack / foci items share a separate PlacementPosition namespace from main-pack loot. */
 	static bool IsPackSlotItem(const FACEWorldObject& Obj);
+	void GetInventorySlotGuids(int32 ContainerGuid, bool bPackSlots, TArray<int32>& Out) const;
 	/**
 	 * Index into a (possibly mixed item/pack) ContainerContents list for a slot Placement
 	 * in that ContainerType namespace — matches UI DestSlot / server PlacementPosition.
@@ -1050,13 +1088,14 @@ private:
 	double NetworkDispatchAge(double Now) const;
 	double NetworkPumpBudgetSeconds(bool bSocketBacklog) const;
 	void RequestMissingS2CPackets(double Now);
-	void ProcessReceivedFragment(const FReceivedFragment& Fragment);
+	void ProcessReceivedFragment(const FReceivedFragment& Fragment, double ReceivedAt = FPlatformTime::Seconds());
 	void ResetReceivedMessages();
 	void RemovePartialMessage(uint64 BlobId);
 	void ExpireEphemeralMessages(double Now);
-	void ReceiveGameMessage(const TArray<uint8>& Message);
+	void ReceiveGameMessage(const TArray<uint8>& Message, double ReceivedAt = FPlatformTime::Seconds());
 	bool AcceptPropertyStamp(const TArray<uint8>& Message);
 	void QueueReadyGameEvents(int32 Owner);
+	void ForgetObjectEventOrder(int32 Owner);
 	void DispatchReadyGameEvent();
 
 	static uint32 HeaderHash32(uint32 Sequence, EACEPacketHeaderFlags Flags, uint16 Id, uint16 Time, uint16 Size, uint16 Iteration);
@@ -1172,6 +1211,7 @@ private:
 	TSet<uint32> RejectedS2CPackets;
 	float AutoPosTimer = 0.f;
 	void TickPositionReporting(float DeltaSeconds);
+	bool HasPositionReportChanged() const;
 	FACEPosition LastReportedPosition;
 	bool bHaveReportedPosition = false;
 	bool bLastReportedContact = true;
@@ -1186,6 +1226,8 @@ private:
 	int32 PendingEnterCharacterId = 0;
 	bool bLoginCompleteSent = false;
 	bool bMoving = false;
+	bool bReportedTranslation = false;
+	bool bLocalMissileTravel = false;
 	bool bForcePositionReporting = false;
 	/** Contact flag for periodic AutonomousPosition (0 while airborne). */
 	bool bAutoPosContact = true;
@@ -1230,6 +1272,16 @@ private:
 	float VendorSellRate = 1.f;
 	FString VendorCurrencyName;
 	int32 VendorCurrencyCount = 0;
+	uint32 VendorReportedCurrencyWeenie = 0;
+	int32 VendorServerFunds = 0;
+	bool bVendorHasSupplementalCurrency = false;
+	bool UsesReportedVendorCurrency() const
+	{
+		return VendorCurrencyWeenie != 0 && VendorCurrencyWeenie == VendorReportedCurrencyWeenie
+			&& (bVendorHasSupplementalCurrency || !bVendorCurrencyInInventory);
+	}
+	int32 PendingVendorCurrencyCost = 0;
+	mutable bool bVendorCurrencyInInventory = false;
 	mutable uint64 VendorPurseRevision = MAX_uint64;
 	mutable uint32 VendorPurseWeenie = 0;
 	mutable int32 VendorPurseCount = 0;

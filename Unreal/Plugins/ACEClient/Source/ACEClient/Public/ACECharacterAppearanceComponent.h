@@ -47,6 +47,7 @@ public:
 	void SetTurnInput(float Turn);
 	bool IsMovementLockedByAction() const;
 	bool HasPendingCombatForwardMotion() const;
+	bool HasPendingCastForwardMotion() const;
 	FTransform AdvanceWalkingMotion(float Dt, float& CycleSeconds);
 	void SetRemoteWalkingFrame(const ACEWalkingMotion::FLink& Link, float CycleSeconds, bool bHadTransition, float CycleTime = -1.f);
 	bool HasWalkingTransition() const { return WalkingMotion.HasPending(); }
@@ -59,6 +60,7 @@ public:
 	/** Keep shared source assets alive while this appearance uses private lighting copies. */
 	UPROPERTY() TArray<TObjectPtr<class UMaterialInterface>> AppearanceSourceMaterials;
 	bool bWorldLightingInterior = false;
+	bool bWorldLightingEnclosed = false;
 	UACECharacterAppearanceComponent();
 
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
@@ -114,6 +116,7 @@ public:
 		bool bLeftTracked, bool bRightTracked, float Dt);
 	void ResetVRLowerBody() { bVRLowerBodyReady = false; VRGaitTime = VRGaitBlend = 0.f; VRTorsoAngles = FVector::ZeroVector; }
 private:
+	bool UsesClassicCasting() const;
 	FVector VRTorsoAngles = FVector::ZeroVector;
 	bool bVRLowerBodyReady = false;
 	FVector VRPreviousBodyLocation = FVector::ZeroVector;

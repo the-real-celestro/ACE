@@ -21,6 +21,8 @@
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SScaleBox.h"
 #include "Widgets/Layout/SUniformGridPanel.h"
+#include "Widgets/SOverlay.h"
+#include "Widgets/Layout/SScrollBox.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Text/STextBlock.h"
 #include "Brushes/SlateRoundedBoxBrush.h"
@@ -32,6 +34,13 @@
 namespace
 {
     const FString BarId = TEXT("__bar");
+    const FVector2D WaypointArrowFrameSize(290,225);
+    void ResizeWaypointArrow(UACEPluginSubsystem& Host, FVector2D Delta, bool Save)
+    {
+        // Project the drag onto the frame diagonal so both axes resize the readout uniformly.
+        const double Change = FVector2D::DotProduct(Delta, WaypointArrowFrameSize) / WaypointArrowFrameSize.SizeSquared();
+        Host.SetWaypointArrowScale(Host.WaypointArrowScale() + Change, Save);
+    }
     // Hunt Ledger was fixed-size; its old .size entry stored a snapshot with
     // editor chrome. Only new user resizes should override its automatic height.
     FString SizeKey(const FString& Id){return Id+(Id==TEXT("huntledger")?TEXT(".body_size"):TEXT(".size"));}
@@ -198,7 +207,15 @@ namespace
             Locked=Args._Locked;
             Frameless=Args._Frameless;
             CanManipulate=Args._CanManipulate;ContextMenu=Args._ContextMenu;
-            if(Frameless){ChildSlot[Args._Content.Widget];return;}
+            if(Frameless)
+            {
+                if(Id==TEXT("waypoint.arrow"))
+                    ChildSlot[SNew(SOverlay)
+                        +SOverlay::Slot()[Args._Content.Widget]
+                        +SOverlay::Slot().HAlign(HAlign_Right).VAlign(VAlign_Bottom)[MakeResizeGrip()]];
+                else ChildSlot[Args._Content.Widget];
+                return;
+            }
             auto Title = SNew(SHorizontalBox);
             const bool IsBar=bool(Args._ToggleMinimized);
             if(IsBar){ConstructBar(Args);return;}
@@ -253,9 +270,7 @@ namespace
                 +SVerticalBox::Slot().FillHeight(1)[SNew(SBox).Padding(0,IsBar?0:3)
                     .Tag(Args._CompactWhenLocked?FName(TEXT("LedgerContent")):FName(NAME_None))
                     .Visibility_Lambda([Mini=Args._Minimized](){return Mini.Get(false)?EVisibility::Collapsed:EVisibility::Visible;})[Args._Content.Widget]]
-                +SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Right)[SNew(SBorder).Padding(FMargin(12,2)).Visibility_Lambda([this]{return Resize&&(!CanManipulate||CanManipulate())?EVisibility::Visible:EVisibility::Collapsed;})
-                    .ToolTip(FACEPluginStyle::Tooltip(FText::FromString(TEXT("Drag to resize")))).Cursor(EMouseCursor::ResizeSouthEast)
-                    .OnMouseButtonDown_Lambda([this](const FGeometry&,const FPointerEvent& E){if(E.GetEffectingButton()!=EKeys::LeftMouseButton||(CanManipulate&&!CanManipulate()))return FReply::Unhandled();Resizing=true;return FReply::Handled().CaptureMouse(SharedThis(this));})[Caption(TEXT("◢"))]]]];
+                +SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Right)[MakeResizeGrip()]]];
         }
         void ConstructBar(const FArguments& Args)
         {
@@ -383,6 +398,7 @@ namespace
             if(!Frameless||E.GetEffectingButton()!=EKeys::LeftMouseButton||(CanManipulate&&!CanManipulate()))return FReply::Unhandled();
             const auto At=G.AbsoluteToLocal(E.GetScreenSpacePosition());
             Resizing=Resize&&At.X>=G.GetLocalSize().X-24&&At.Y>=G.GetLocalSize().Y-24;
+            if(!Resizing&&!Move)return FReply::Unhandled();
             Dragging=!Resizing;return FReply::Handled().CaptureMouse(SharedThis(this));
         }
         virtual FReply OnMouseMove(const FGeometry& G,const FPointerEvent& E) override
@@ -402,6 +418,17 @@ namespace
         virtual void OnMouseCaptureLost(const FCaptureLostEvent& E) override
         { if(Dragging)Move(FVector2D::ZeroVector,true);if(Resizing&&Resize)Resize(FVector2D::ZeroVector,true);Dragging=Resizing=false;SCompoundWidget::OnMouseCaptureLost(E); }
     private:
+        TSharedRef<SWidget> MakeResizeGrip()
+        {
+            return SNew(SBorder).Tag(TEXT("PluginResizeGrip")).Padding(Frameless?FMargin(5,2):FMargin(12,2))
+                .Visibility_Lambda([this]{return Resize&&(!CanManipulate||CanManipulate())?EVisibility::Visible:EVisibility::Collapsed;})
+                .ToolTip(FACEPluginStyle::Tooltip(FText::FromString(TEXT("Drag to resize")))).Cursor(EMouseCursor::ResizeSouthEast)
+                .OnMouseButtonDown_Lambda([this](const FGeometry&,const FPointerEvent& E)
+                {
+                    if(E.GetEffectingButton()!=EKeys::LeftMouseButton||!Resize||(CanManipulate&&!CanManipulate()))return FReply::Unhandled();
+                    Resizing=true;return FReply::Handled().CaptureMouse(SharedThis(this));
+                })[Caption(TEXT("◢"))];
+        }
         TSharedPtr<FACEPluginStyle> Retail;
         TWeakObjectPtr<UACEPluginSubsystem> Host;FString Id;
         float LastOpacity=-1;bool LastHidden=false;
@@ -413,6 +440,19 @@ namespace
         TFunction<bool()> CanManipulate;
         TFunction<FReply(const FGeometry&,const FPointerEvent&)> ContextMenu;
     };
+}
+
+TSharedRef<SWidget> UACEPluginSubsystem::MakeWaypointArrowPreview()
+{
+    // The embedded preview also provides a resize corner on clients with a fixed HUD panel.
+    const TWeakObjectPtr<UACEPluginSubsystem> H(this);
+    return SNew(SBox).Tag(TEXT("Waypoint.ArrowPreview"))
+        .Visibility_Lambda([H]{return H.IsValid()&&H->ShouldShowWaypointArrow()?EVisibility::SelfHitTestInvisible:EVisibility::Collapsed;})
+        .WidthOverride_Lambda([H]{return WaypointArrowFrameSize.X*(H.IsValid()?H->WaypointArrowScale():1.f);})
+        .HeightOverride_Lambda([H]{return WaypointArrowFrameSize.Y*(H.IsValid()?H->WaypointArrowScale():1.f);})
+        [SNew(SPluginFrame).Frameless(true).WindowId(TEXT("waypoint.arrow"))
+            .Resize([H](FVector2D Delta,bool Save){if(H.IsValid())ResizeWaypointArrow(*H.Get(),Delta,Save);})
+            [MakeWaypointPanel(false,true)]];
 }
 
 void SACEPluginDesktop::Construct(const FArguments& Args)
@@ -455,6 +495,7 @@ FVector2D SACEPluginDesktop::DisplaySize(const FWindow& W) const
         }
         if(W.PluginBar&&Host->IsPluginBarMinimized())return FVector2D(Host->IsPluginBarHorizontal()?70:38,18);
         if(W.MapOverlay&&Host->WaypointOption(TEXT("map_minimized"),false))return FVector2D(70,26);
+        if(W.Id==TEXT("waypoint.arrow"))return W.Size*Host->WaypointArrowScale();
     }
     auto Size=W.Size;
     if(W.PluginBar&&Host.IsValid()&&!Host->IsPluginQuickShow())Size.Y-=ACEPluginBarLayout::Header;
@@ -510,6 +551,7 @@ void SACEPluginDesktop::Tick(const FGeometry& G,double Time,float Delta)
     if(BoundsChanged&&!ManagerOnly)Refresh();
     if(auto* Arrow=Windows.Find(TEXT("waypoint.arrow"));Arrow&&Arrow->Open&&Host.IsValid())
         Arrow->Widget->SetVisibility(Host->IsWaypointUnlocked()?EVisibility::Visible:EVisibility::HitTestInvisible);
+
     if(auto* Map=Windows.Find(TEXT("waypoint.dungeon"));Map&&Map->Open&&Host.IsValid())
     {
         const auto P=Host->WaypointPlayerPosition();
@@ -519,7 +561,8 @@ void SACEPluginDesktop::Tick(const FGeometry& G,double Time,float Delta)
     for(auto& Pair:Windows)
     {
         const bool Hidden=Host.IsValid()&&Host->IsPluginWindowChromeHidden(Pair.Key);
-        if(BoundsChanged||Hidden!=Pair.Value.HiddenChrome||!Pair.Value.LedgerId.IsEmpty()||Pair.Key==TEXT("actiondeck")||Pair.Key==TEXT("thirdeye")||Pair.Key==TEXT("ucmmicro"))Layout(Pair.Value);
+        if(BoundsChanged||Hidden!=Pair.Value.HiddenChrome||!Pair.Value.LedgerId.IsEmpty()||Pair.Key==TEXT("actiondeck")||Pair.Key==TEXT("thirdeye")||Pair.Key==TEXT("ucmmicro")
+            ||(Pair.Value.Open&&Pair.Key==TEXT("waypoint.arrow")))Layout(Pair.Value);
         Pair.Value.HiddenChrome=Hidden;
     }
 }
@@ -545,7 +588,7 @@ void SACEPluginDesktop::SaveOverlayLayout()
     for(const auto& Pair:Windows)
     {
         Host->SavePluginWindowPosition(Pair.Key,Pair.Value.Position);
-        if(!Pair.Value.PluginBar)Host->SavePluginWindowPosition(SizeKey(Pair.Key),Pair.Value.Size);
+        if(!Pair.Value.PluginBar&&Pair.Key!=TEXT("waypoint.arrow"))Host->SavePluginWindowPosition(SizeKey(Pair.Key),Pair.Value.Size);
     }
 }
 void SACEPluginDesktop::Resize(const FString& Id,FVector2D Delta,bool Save)
@@ -568,6 +611,11 @@ void SACEPluginDesktop::Resize(const FString& Id,FVector2D Delta,bool Save)
          if(Save){BarResizeExtent=BarResizeDelta=FVector2D::ZeroVector;}
          return;
      }
+     if(Id==TEXT("waypoint.arrow"))
+     {
+         if(Host.IsValid()){ResizeWaypointArrow(*Host.Get(),Delta,Save);Layout(*W);}
+         return;
+     }
      if(UACEPluginSubsystem::IsLedger(Id))
      {
          // Persist the list area; pinning only hides the editor chrome.
@@ -581,16 +629,26 @@ void SACEPluginDesktop::Resize(const FString& Id,FVector2D Delta,bool Save)
      if(Id==TEXT("ucmmicro")&&W->Size.X<312&&Host.IsValid()&&Host->LedgerOption(Id,TEXT("condensed"))&&!FMath::IsNearlyZero(Delta.Y))
          Delta.Y=2*(FMath::Max(250.,W->Size.Y*.5)+Delta.Y)-W->Size.Y;
      if(Id==TEXT("thirdeye"))W->Size=DisplaySize(*W);
-     W->Size+=Delta;const double MinWidth=Id==TEXT("actiondeck")?360.:Id==TEXT("itemtools")?380.:Id==TEXT("ucmmicro")?160.:96.,MinHeight=64.;W->Size.X=FMath::Clamp(W->Size.X,MinWidth,FMath::Max(MinWidth,ViewSize.X));W->Size.Y=FMath::Clamp(W->Size.Y,MinHeight,FMath::Max(MinHeight,ViewSize.Y));Layout(*W);
+     W->Size+=Delta;const double MinWidth=Id==TEXT("actiondeck")?360.:Id==TEXT("itemtools")?380.:Id==TEXT("ucmmicro")?160.:Id==TEXT("waypoint.route")?280.:96.,MinHeight=Id==TEXT("waypoint.route")?180.:64.;W->Size.X=FMath::Clamp(W->Size.X,MinWidth,FMath::Max(MinWidth,ViewSize.X));W->Size.Y=FMath::Clamp(W->Size.Y,MinHeight,FMath::Max(MinHeight,ViewSize.Y));Layout(*W);
      if(Save&&Host.IsValid())Host->SavePluginWindowPosition(PanelSizeKey(Id),W->Size);}
 }
 void SACEPluginDesktop::Raise(const FString& Id)
 {if(Id!=BarId)if(auto* W=Windows.Find(Id))W->Slot->SetZOrder(++TopOrder);}
+FString SACEPluginDesktop::ResolveWindowId(const FString& Id) const
+{
+    // NAV and Map are entry views of the same interactive Waypoint interface.
+    // Keep the first frame and its current page, input and layout. The pinned
+    // minimap and direction arrow remain separate HUD readouts.
+    if(Id==TEXT("waypoint")||Id==TEXT("waypoint.map"))
+        for(const TCHAR* Existing:{TEXT("waypoint"),TEXT("waypoint.map")})
+            if(Windows.Contains(Existing))return Existing;
+    return Id;
+}
 bool SACEPluginDesktop::IsOpen(const FString& Id) const
-{const auto* W=Windows.Find(Id);return W&&W->Open;}
+{const auto* W=Windows.Find(ResolveWindowId(Id));return W&&W->Open;}
 bool SACEPluginDesktop::ContainsPoint(const FString& Id,FVector2D Absolute) const
 {
-    const auto* W=Windows.Find(Id);
+    const auto* W=Windows.Find(ResolveWindowId(Id));
     return W&&W->Open&&W->Widget&&W->Widget->GetCachedGeometry().IsUnderLocation(Absolute);
 }
 void SACEPluginDesktop::Hide(const FString& Id,bool Remember)
@@ -598,27 +656,45 @@ void SACEPluginDesktop::Hide(const FString& Id,bool Remember)
     if(auto* W=Windows.Find(Id))
     {
         const bool Focused=W->Widget->HasKeyboardFocus()||W->Widget->HasFocusedDescendants();
-        if(Host.IsValid()&&Remember)Host->SavePluginWindowVisibility(Id,false);
+        if(Host.IsValid()&&Remember)
+        {
+            if(Id==TEXT("waypoint.arrow"))Host->SetWaypointOption(TEXT("arrow"),false);
+            else Host->SavePluginWindowVisibility(Id,false);
+        }
         W->Open=false;W->Widget->SetVisibility(EVisibility::Collapsed);
         if(Focused)FSlateApplication::Get().SetAllUserFocusToGameViewport();
     }
 }
-void SACEPluginDesktop::Toggle(const FString& Id)
+void SACEPluginDesktop::Toggle(const FString& RequestedId)
 {
-    if(!Host.IsValid())return;
+    const FString Id=ResolveWindowId(RequestedId);
+    if(IsOpen(Id))Hide(Id);
+    else Open(Id);
+}
+bool SACEPluginDesktop::Open(const FString& RequestedId)
+{
+    if(!Host.IsValid())return false;
+    const FString Id=ResolveWindowId(RequestedId);
     const bool Manager=Id==TEXT("__manager");
     TSharedPtr<FACEClientPlugin> Plugin;
-    for(auto P:Host->Plugins)if((P->Id==Id || (Id.StartsWith(TEXT("waypoint."))&&P->Id==TEXT("waypoint")) || (Id==TEXT("ucm.log")&&P->Id==TEXT("ucm")))&&(P->Enabled||Id==TEXT("ucm.log")))Plugin=P;
-    if(!Plugin&&!Manager)return;
+    for(auto P:Host->Plugins)if((P->Id==Id || (Id.StartsWith(TEXT("waypoint."))&&P->Id==TEXT("waypoint")) || (Id==TEXT("ucm.log")&&(P->Id==TEXT("ucm")||P->UsesCompactControls())))&&(P->Enabled||Id==TEXT("ucm.log")))Plugin=P;
+    if(!Plugin&&!Manager&&!(Id==TEXT("waypoint.arrow")&&Host->ShouldShowWaypointArrow()))return false;
+    if(Id==TEXT("waypoint.route")&&Host->WaypointItinerary.IsEmpty())return false;
     FACEPluginStyle::Use(Host.Get());
+    const bool Arrow=Id==TEXT("waypoint.arrow");
+    if(Arrow&&!Host->ShouldShowWaypointArrow())return false;
+    TAttribute<EVisibility> OpenVisibility(EVisibility::Visible);
+    if(Arrow)OpenVisibility.BindLambda([H=Host]()
+    {
+        if(!H.IsValid()||!H->ShouldShowWaypointArrow())return EVisibility::Collapsed;
+        return H->IsWaypointUnlocked()?EVisibility::Visible:EVisibility::HitTestInvisible;
+    });
     if(auto* W=Windows.Find(Id))
     {
-        if(W->Open)Hide(Id);
-        else {Host->SavePluginWindowVisibility(Id,true);W->Open=true;W->Widget->SetVisibility(EVisibility::Visible);Raise(Id);}
-        return;
+        Host->SavePluginWindowVisibility(Id,true);W->Open=true;W->Widget->SetVisibility(OpenVisibility);
+        Layout(*W);Raise(Id);return true;
     }
     FWindow W;W.Id=Id;W.Position=Host->GetPluginWindowPosition(Id,FVector2D(84+24*(Windows.Num()-1),80+24*(Windows.Num()-1)));W.Size=Host->GetPluginWindowPosition(PanelSizeKey(Id),FVector2D(780,700));
-    const bool Arrow=Id==TEXT("waypoint.arrow");
     if(Id==TEXT("wiki"))W.Size=Host->GetPluginWindowPosition(PanelSizeKey(Id),FVector2D(520,540));
     if(Id==TEXT("treestats"))W.Size=Host->GetPluginWindowPosition(PanelSizeKey(Id),FVector2D(460,330));
     const bool Dungeon=Id==TEXT("waypoint.dungeon");
@@ -633,10 +709,11 @@ void SACEPluginDesktop::Toggle(const FString& Id)
     if(Id==TEXT("thirdeye"))W.Size=Host->GetPluginWindowPosition(TEXT("thirdeye.slim_size"),FVector2D(320,100));
     if(Id==TEXT("actiondeck"))W.Size=Host->GetPluginWindowPosition(Id+TEXT(".size"),FVector2D(530,203));
     if(Id==TEXT("ucm.log"))W.Size=Host->GetPluginWindowPosition(PanelSizeKey(Id),FVector2D(620,360));
+    if(Id==TEXT("waypoint.route"))W.Size=Host->GetPluginWindowPosition(PanelSizeKey(Id),FVector2D(440,360));
     if(Manager)W.Size=Host->GetPluginWindowPosition(Id+TEXT(".size"),FACEPluginStyle::IsCodex()?FVector2D(880,640):FVector2D(740,600));
-    if(Arrow)W.Size=FVector2D(290,225);
+    if(Arrow)W.Size=WaypointArrowFrameSize;
     if(Dungeon)W.Size=Host->GetPluginWindowPosition(Id+TEXT(".size"),FVector2D(420,420));
-    W.Widget=SNew(SPluginFrame).Host(Host.Get()).WindowId(Id).Title_Lambda([Id,Manager,Arrow,Plugin](){return Manager?TEXT("Plugin Manager"):Id==TEXT("ucm.log")?TEXT("UCM Log"):Arrow?TEXT("Waypoint · drag when unlocked"):Id==TEXT("waypoint.map")?TEXT("Waypoint Map"):Plugin->DisplayTitle();})
+    W.Widget=SNew(SPluginFrame).Host(Host.Get()).WindowId(Id).Title_Lambda([Id,Manager,Arrow,Plugin](){return Manager?TEXT("Plugin Manager"):Id==TEXT("ucm.log")?TEXT("UCM Log"):Arrow?TEXT("Waypoint · drag when unlocked"):Id==TEXT("waypoint.map")?TEXT("Waypoint Map"):Id==TEXT("waypoint.route")?TEXT("Waypoint Route"):Plugin->DisplayTitle();})
         .Frameless(Arrow||Dungeon)
         .Icon(WindowIcon(Host.Get(),Id))
         .Subtitle_Lambda([H=Host,Manager,Plugin,Ledger]()
@@ -648,18 +725,19 @@ void SACEPluginDesktop::Toggle(const FString& Id)
         .Locked_Lambda([H=Host,Id]{return H.IsValid()&&H->IsPluginWindowChromeHidden(Id);})
         .CanManipulate([H=Host,Id]{return H.IsValid()&&H->CanManipulatePluginWindow(Id);})
         .Move([this,Id](FVector2D D,bool Save){Move(Id,D,Save);})
-        .Resize(Arrow?TFunction<void(FVector2D,bool)>():TFunction<void(FVector2D,bool)>([this,Id](FVector2D D,bool Save){Resize(Id,D,Save);}))
-        .Raise([this,Id](){Raise(Id);}).Close([this,Id,Manager,Arrow](){if(Manager&&ManagerOnly){Host->TogglePanel();return;}Hide(Id);if(Arrow)Host->SetWaypointOption(TEXT("arrow"),false);})[Manager?Host->MakePanel():Dungeon?Host->MakeWaypointDungeonOverlay():Arrow?Host->MakeWaypointPanel(false,true):Host->MakePanel(Id)];
+        .Resize([this,Id](FVector2D D,bool Save){Resize(Id,D,Save);})
+        .Raise([this,Id](){Raise(Id);}).Close([this,Id,Manager](){if(Manager&&ManagerOnly){Host->CloseDesktopPluginManager();return;}Hide(Id);})[Manager?Host->MakePanel():Dungeon?Host->MakeWaypointDungeonOverlay():Arrow?Host->MakeWaypointPanel(false,true):Host->MakePanel(Id)];
     if(Dungeon)W.Widget->SetVisibility(EVisibility::Collapsed); // Tick validates the current cell before showing it.
-    if(Arrow)W.Widget->SetVisibility(TAttribute<EVisibility>::CreateLambda([H=Host](){return H.IsValid()&&H->WaypointOption(TEXT("arrow"))?(H->IsWaypointUnlocked()?EVisibility::Visible:EVisibility::HitTestInvisible):EVisibility::Collapsed;}));
+    if(Arrow)W.Widget->SetVisibility(OpenVisibility);
     Canvas->AddSlot().Expose(W.Slot).Alignment(FVector2D::ZeroVector).ZOrder(++TopOrder)[W.Widget.ToSharedRef()];Layout(W);Windows.Add(Id,W);
     Host->SavePluginWindowVisibility(Id,true);
+    return true;
 }
 void SACEPluginDesktop::Refresh()
 {
     if(!Host.IsValid()||ManagerOnly)return;
     FACEPluginStyle::Use(Host.Get());
-    for(const auto& P:Host->Plugins)if(P->Enabled&&Host->WasPluginWindowOpen(P->Id)&&!Windows.Contains(P->Id))Toggle(P->Id);
+    for(const auto& P:Host->Plugins)if(P->Enabled&&Host->WasPluginWindowOpen(P->Id)&&!Windows.Contains(ResolveWindowId(P->Id)))Open(P->Id);
     Windows.FindChecked(BarId).Widget->SetVisibility(Host->IsPluginBarVisible()?EVisibility::Visible:EVisibility::Collapsed);
     Layout(Windows.FindChecked(BarId));
     const bool Horizontal=Host->IsPluginBarHorizontal();
@@ -673,20 +751,25 @@ void SACEPluginDesktop::Refresh()
     Next+=FACEPluginStyle::ThemeName()+(Labels?TEXT("|labels|"):TEXT("|icons|"))
         +(Large?TEXT("large|"):TEXT("small|"))+FString::SanitizeFloat(TextScale)
         +FString::Printf(TEXT("|%d|%g|%g"),Host->GetPluginBarColumns(),ConstrainWindows?ViewSize.X:0.,ConstrainWindows?ViewSize.Y:0.);
-    if(Host->Plugins.ContainsByPredicate([](const auto& P){return P->Id==TEXT("ucm");}))Enabled.Add(TEXT("ucm.log"));
+    if(Host->Plugins.ContainsByPredicate([](const auto& P){return P->Id==TEXT("ucm")||P->UsesCompactControls();}))Enabled.Add(TEXT("ucm.log"));
     for(const TCHAR* Id:{TEXT("ucm.log"),TEXT("waypoint.map")})
         if((Enabled.Contains(Id)||(FString(Id)==TEXT("waypoint.map")&&Enabled.Contains(TEXT("waypoint"))))
-            &&Host->WasPluginWindowOpen(Id)&&!Windows.Contains(Id))Toggle(Id);
+            &&Host->WasPluginWindowOpen(Id)&&!Windows.Contains(ResolveWindowId(Id)))Open(Id);
     if(Enabled.Contains(TEXT("waypoint")))
     {
-        Enabled.Add(TEXT("waypoint.map"));Enabled.Add(TEXT("waypoint.arrow"));Enabled.Add(TEXT("waypoint.dungeon"));
-        const bool Show=Host->WaypointOption(TEXT("arrow"));
-        if(Show && !IsOpen(TEXT("waypoint.arrow")))Toggle(TEXT("waypoint.arrow"));
-        else if(!Show && IsOpen(TEXT("waypoint.arrow")))Hide(TEXT("waypoint.arrow"));
+        Enabled.Add(TEXT("waypoint.map"));Enabled.Add(TEXT("waypoint.arrow"));Enabled.Add(TEXT("waypoint.dungeon"));Enabled.Add(TEXT("waypoint.route"));
+        if(!Host->WaypointItinerary.IsEmpty()&&Host->WasPluginWindowOpen(TEXT("waypoint.route"))&&!Windows.Contains(TEXT("waypoint.route")))Open(TEXT("waypoint.route"));
+
         const bool Pin=Host->WaypointOption(TEXT("dungeon_overlay"));
         if(Pin&&!IsOpen(TEXT("waypoint.dungeon")))Toggle(TEXT("waypoint.dungeon"));
         else if(!Pin&&IsOpen(TEXT("waypoint.dungeon")))Hide(TEXT("waypoint.dungeon"));
     }
+    if(Host->ShouldShowWaypointArrow())
+    {
+        Enabled.Add(TEXT("waypoint.arrow"));
+        if(!IsOpen(TEXT("waypoint.arrow")))Open(TEXT("waypoint.arrow"));
+    }
+    else if(IsOpen(TEXT("waypoint.arrow")))Hide(TEXT("waypoint.arrow"),false);
     if(Next==Signature&&Buttons->GetChildren()->Num())return;
     Signature=Next;
     for(auto It=Windows.CreateIterator();It;++It)if(It.Key()!=BarId&&!Enabled.Contains(It.Key()))
@@ -820,9 +903,17 @@ void UACEPluginSubsystem::UpdateDesktopDock()
     auto* PC=Cast<AACEPlayerController>(GI->GetFirstLocalPlayerController());
     auto* C=GI->GetSubsystem<UACEClientSubsystem>();
     if(!V||!PC||!C||C->GetSessionState()!=EACESessionState::InWorld||PC->IsVRActive()||PC->IsMobileActive())
-    {RemoveDesktopDock();return;}
+    {
+        const bool LeavingDesktop=DesktopDock.IsValid()||(PC&&(PC->IsVRActive()||PC->IsMobileActive()));
+        RemoveDesktopDock();
+        if(LeavingDesktop)CloseDesktopPluginManager(false);
+        return;
+    }
     if(!DesktopDock)
     {
+        // A login manager may contain an embedded plugin. Desktop gameplay
+        // instead opens that plugin in its one dock-owned frame.
+        CloseDesktopPluginManager(false);
         DesktopDock=SNew(SACEPluginDesktop).Host(this);
         DesktopDock->SetVisibility(TAttribute<EVisibility>::CreateLambda([Weak=TWeakObjectPtr<AACEPlayerController>(PC)]()
             {return Weak.IsValid()&&!Weak->IsDesktopInterfaceHidden()?EVisibility::SelfHitTestInvisible:EVisibility::Collapsed;}));
@@ -837,10 +928,25 @@ void UACEPluginSubsystem::RemoveDesktopDock()
     if(DesktopDock)if(auto* V=GetGameInstance()->GetGameViewportClient())V->RemoveViewportWidgetContent(DesktopDock.ToSharedRef());
     DesktopDock.Reset();
 }
+bool UACEPluginSubsystem::OpenPluginWindow(const FString& Id)
+{
+    if(auto* PC=Cast<AACEPlayerController>(GetGameInstance()->GetFirstLocalPlayerController());PC&&PC->IsMobileActive()&&PC->MobileWidget)
+    {
+        const FName Page(*(TEXT("Plugin:")+Id));
+        if(PC->MobileWidget->Panel!=Page&&!PC->MobileWidget->IsHUDPluginVisible(Id))PC->MobileWidget->OpenPanel(Page);
+        return IsPluginWindowOpen(Id);
+    }
+    UpdateDesktopDock();return DesktopDock&&DesktopDock->Open(Id);
+}
 void UACEPluginSubsystem::TogglePluginWindow(const FString& Id)
 {
     if(auto* PC=Cast<AACEPlayerController>(GetGameInstance()->GetFirstLocalPlayerController());PC && PC->IsMobileActive() && PC->MobileWidget)
     {
+        if(Id==TEXT("waypoint.arrow"))
+        {
+            if(PC->MobileWidget->IsHUDPluginVisible(Id))SetWaypointOption(TEXT("arrow"),false);
+            return;
+        }
         const FName Page(*(TEXT("Plugin:")+Id));
         if(PC->MobileWidget->Panel==Page)PC->MobileWidget->ClosePanel();
         else if(PC->MobileWidget->IsHUDPluginVisible(Id))PC->MobileWidget->ToggleHUDPlugin(Id);
@@ -862,17 +968,24 @@ bool UACEPluginSubsystem::WasPluginWindowOpen(const FString& Id) const
     // Preserve ledger preferences from versions before ordinary windows saved
     // visibility. Arrow/pinned-map visibility remains owned by waypoint options.
     if(IsLedger(Id))return LedgerOption(Id,TEXT("visible"));
+    if(Id==TEXT("waypoint.arrow"))return WaypointOption(TEXT("arrow"));
     const TSharedPtr<FJsonObject>* Visible=nullptr;bool Open=false;
     if(Settings&&Settings->TryGetObjectField(TEXT("_window_visibility"),Visible))(*Visible)->TryGetBoolField(Id,Open);
     return Open;
 }
 void UACEPluginSubsystem::SavePluginWindowVisibility(const FString& Id,bool Open)
 {
-    if(!Settings)return;
+    if(!Settings||Id==TEXT("waypoint.arrow"))return;
     if(IsLedger(Id)){SetLedgerOption(Id,TEXT("visible"),Open);return;}
     const TSharedPtr<FJsonObject>* Existing=nullptr;
     auto Visible=Settings->TryGetObjectField(TEXT("_window_visibility"),Existing)?*Existing:MakeShared<FJsonObject>();
-    bool Previous=false;if(Visible->TryGetBoolField(Id,Previous)&&Previous==Open)return;
+    const FString Other=Id==TEXT("waypoint")?TEXT("waypoint.map"):Id==TEXT("waypoint.map")?TEXT("waypoint"):TEXT("");
+    bool Previous=false,OtherOpen=false;
+    const bool Same=Visible->TryGetBoolField(Id,Previous)&&Previous==Open;
+    if(Same&&(Other.IsEmpty()||(Visible->TryGetBoolField(Other,OtherOpen)&&!OtherOpen)))return;
+    // Restore only the entry view that owns the frame. A stale alias must not
+    // resurrect another interface after the user closes this one.
+    if(!Other.IsEmpty())Visible->SetBoolField(Other,false);
     Visible->SetBoolField(Id,Open);Settings->SetObjectField(TEXT("_window_visibility"),Visible);SaveSettings();
 }
 bool UACEPluginSubsystem::IsPluginBarVisible() const

@@ -12,6 +12,7 @@ class SACEPluginDesktop : public SCompoundWidget
 {
     friend class FACEPluginHostTest;
     friend class FACEPluginBarPresentationTest;
+    friend class FACEPluginWindowTest;
     friend class FACELedgerTest;
     friend class FACEUCMLogTest;
     friend class FACEActionDeckTest;
@@ -19,6 +20,8 @@ public:
     SLATE_BEGIN_ARGS(SACEPluginDesktop):_Host(nullptr),_ManagerOnly(false){} SLATE_ARGUMENT(UACEPluginSubsystem*, Host) SLATE_ARGUMENT(bool,ManagerOnly) SLATE_END_ARGS()
     void Construct(const FArguments& Args);
     void Refresh();
+    /** Show and raise an existing window, creating it only on its first open. */
+    bool Open(const FString& Id);
     void Toggle(const FString& Id);
     bool IsOpen(const FString& Id) const;
     bool ContainsPoint(const FString& Id, FVector2D Absolute) const;
@@ -49,6 +52,7 @@ private:
     int32 TopOrder = 1;
     bool ConstrainWindows = true;
     bool ManagerOnly = false;
+    FString ResolveWindowId(const FString& Id) const;
     void Layout(FWindow& Window);
     FVector2D DisplaySize(const FWindow& Window) const;
     void Move(const FString& Id, FVector2D Delta, bool Save);

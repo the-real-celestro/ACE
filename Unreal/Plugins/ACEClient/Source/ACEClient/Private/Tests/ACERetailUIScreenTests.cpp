@@ -1960,8 +1960,40 @@ bool FACERetailScreenTest::RunTest(const FString& Parameters)
         Cast<UCanvasPanelSlot>(ItemBorder->Slot)->GetZOrder()>Cast<UCanvasPanelSlot>(Gameplay->ExamScroll->Slot)->GetZOrder());
     TestTrue(TEXT("Visible inventory item starts a drag"),Gameplay->TryBeginInventoryDrag(ItemLocal));
     Gameplay->UpdateInventoryDrag(ItemLocal+FVector2D(24,0));
+    TestTrue(TEXT("Ordinary wand drag uses its inventory foreground"),Gameplay->InvDragIcon
+        && Gameplay->InvDragIcon->Background.GetResourceObject()==ItemBorder->Background.GetResourceObject());
     Gameplay->TryFinishInventoryDrag(ItemLocal);
     TestEqual(TEXT("Drag back to its source slot cannot arm double-click use"),Gameplay->LastInvClickGuid,0);
+    {
+        FACEWorldObject Pearl;
+        Pearl.Guid=30201; Pearl.WeenieClassId=30201; Pearl.Name=TEXT("Pearl of Defending");
+        Pearl.ItemType=ACEItemType::Gem; Pearl.ContainerId=Player.Guid; Pearl.PlacementPosition=1;
+        Pearl.IconId=0x06005B67; Pearl.IconOverlayId=0x06005B36; Pearl.IconUnderlayId=0x06005B0C; Pearl.UiEffects=1;
+        Client->Session->UpsertWorldObject(Pearl);
+        Gameplay->RefreshInventoryOverlays(); CaptureScreen(TEXT("GameplayRareInventory"));
+        const int32 Index=Gameplay->InventorySlotGuids.IndexOfByKey(Pearl.Guid);
+        if (TestTrue(TEXT("Pearl of Defending appears in the backpack"),Gameplay->InventorySlots.IsValidIndex(Index)))
+        {
+            const auto* PearlSlot=Gameplay->InventorySlots[Index].Get();
+            const auto& Geo=PearlSlot->GetCachedGeometry();
+            const FVector2D Start=Canvas->GetCachedGeometry().AbsoluteToLocal(Geo.LocalToAbsolute(Geo.GetLocalSize()*.5));
+            TestTrue(TEXT("Pearl drag starts from its inventory slot"),Gameplay->TryBeginInventoryDrag(Start));
+            const FVector2D PreviewPoint=Start-FVector2D(112,0);
+            const FVector2D PreviousCursor=FSlateApplication::Get().GetCursorPos();
+            ON_SCOPE_EXIT { FSlateApplication::Get().SetCursorPos(PreviousCursor); };
+            FSlateApplication::Get().SetCursorPos(Canvas->GetCachedGeometry().LocalToAbsolute(PreviewPoint));
+            Gameplay->UpdateInventoryDrag(PreviewPoint);
+            auto* Foreground=Resources->ResolveItemForeground(Pearl.IconId,Pearl.IconOverlayId,Pearl.UiEffects);
+            TestTrue(TEXT("Pearl drag includes its overlay and effect mask"),Foreground && Gameplay->InvDragIcon
+                && Gameplay->InvDragIcon->Background.GetResourceObject()==Foreground
+                && PearlSlot->Background.GetResourceObject()==Foreground);
+            CaptureScreen(TEXT("GameplayPearlOfDefendingDrag"));
+            Gameplay->CancelInventoryDrag();
+        }
+        Client->SelectObject(Item.Guid);
+        Client->Session->WorldObjects.Remove(Pearl.Guid);
+        Gameplay->RefreshInventoryOverlays();
+    }
     ExaminationWindow->UserDragX=PreviousExaminationDrag.X; ExaminationWindow->UserDragY=PreviousExaminationDrag.Y;
     Gameplay->ShowExamination(false);
     Gameplay->bInvDragPending=true; Gameplay->bInvDragActive=true; Gameplay->InvDragGuid=Item.Guid;
@@ -2182,14 +2214,21 @@ bool FACERetailScreenTest::RunTest(const FString& Parameters)
             TestFalse(TEXT("Unchanged configuration has no pending changes"),Video->HasPendingChanges());
             CheckCameraPreview(*this,Gameplay,Video,[&](const TCHAR* Page){Gameplay->SyncOptionsPanelTab(Page);});
             Gameplay->RefreshOptionsOverlays();
-            TestTrue(TEXT("Unchanged PendingApply and PendingReset use retail disabled state"),PendingApply && PendingReset && !PendingApply->bActivatable && !PendingReset->bActivatable);
+            TestTrue(TEXT("Apply can refresh a clean tab while Reset stays disabled"),PendingApply && PendingReset && PendingApply->bActivatable && !PendingReset->bActivatable);
+            const auto ActiveTab = Gameplay->ActiveOptionsTab;
+            if (!PendingApply) return false;
+            Canvas->PaintStates.FindOrAdd(PendingApply->InstanceId).bHasBrush = true;
+            Gameplay->HandleOptionsNamedClick(TEXT("ApplyButton"));
+            TestTrue(TEXT("Apply invalidates cached HUD paint"), Canvas->PaintStates.IsEmpty());
+            CaptureScreen(TEXT("OptionsRefreshed"));
+            TestTrue(TEXT("The next frame repaints the same open tab"), Gameplay->ActiveOptionsTab == ActiveTab && !Canvas->PaintStates.IsEmpty());
             auto* Toggle=Cast<UCheckBox>(Video->WidgetTree->FindWidget(TEXT("InvertMouseX")));
             if(Toggle)
             {
                 Toggle->SetIsChecked(!Toggle->IsChecked());Gameplay->RefreshOptionsOverlays();
                 TestTrue(TEXT("Changing an option enables Apply and Reset"),Video->HasPendingChanges() && PendingApply && PendingReset && PendingApply->bActivatable && PendingReset->bActivatable);
                 Toggle->SetIsChecked(!Toggle->IsChecked());Gameplay->RefreshOptionsOverlays();
-                TestTrue(TEXT("Restoring the original value disables both buttons"),!Video->HasPendingChanges() && PendingApply && PendingReset && !PendingApply->bActivatable && !PendingReset->bActivatable);
+                TestTrue(TEXT("Restoring the original value still permits a refresh"),!Video->HasPendingChanges() && PendingApply && PendingReset && PendingApply->bActivatable && !PendingReset->bActivatable);
             }
             int32 Collapses=0;
             const auto VisibilityHandle=Video->OnNativeVisibilityChanged.AddLambda([&](ESlateVisibility V)
@@ -2262,7 +2301,7 @@ bool FACERetailScreenTest::RunTest(const FString& Parameters)
                     // changes; retain the actual canvas hit testing and activation.
                     Manager->OnElementActivated.Remove(Gameplay->ActivatedHandle);
                     UACEUIElementManager::ApplyFloatyResizeLayout(Floaty);
-                    for(const FIntPoint Size:{FIntPoint(1920,1080),FIntPoint(2560,1440),FIntPoint(3840,2160),FIntPoint(800,600),FIntPoint(640,480),FIntPoint(800,450),FIntPoint(480,360)})
+                    for(const FIntPoint Size:{FIntPoint(1920,1080),FIntPoint(2560,1440),FIntPoint(3840,2160),FIntPoint(5120,1440),FIntPoint(800,600),FIntPoint(640,480),FIntPoint(800,450),FIntPoint(480,360)})
                     {
                         ScreenSize=Size;
                         CaptureScreen(FString::Printf(TEXT("OptionsWindowResize_%d"),Size.X));
@@ -2455,6 +2494,15 @@ bool FACERetailScreenTest::RunTest(const FString& Parameters)
         TestTrue(TEXT("Report scroll area ends above the dialog buttons"),ReportGeometry.LocalToAbsolute(ReportGeometry.GetLocalSize()).Y<=ReviewGeometry.GetAbsolutePosition().Y);
         NativeClick(TEXT("KeymapFileOK"));
         TestFalse(TEXT("Review returns to the mapping draft"),Gameplay->bKeymapImportOpen);
+        const FString CyclePath=FPaths::ProjectSavedDir()/TEXT("Automation/CycleFixture.keymap");
+        FFileHelper::SaveStringToFile(TEXT("Devices [ Keyboard [ GUID_SysKeyboard ] ] Bindings [ "
+            "ItemSelectionCommands [ SelectionNextMonster [ \"\" [ 0 DIK_EQUALS ] ] ] "
+            "MagicCombat [ UseSpellSlot_12 [ \"\" [ 0 DIK_EQUALS ] ] ] ]"),*CyclePath);
+        Gameplay->HandleKeymapImport(CyclePath);
+        TestTrue(TEXT("Overlapping monster and spell bindings offer the Targeting choice"),Gameplay->bKeymapHasCycleConflict);
+        NativeClick(TEXT("KeymapFileCancel")); // Secondary button is labelled Targeting for this report.
+        TestFalse(TEXT("Choosing Targeting releases the spell key in the draft"),ACEInputBindings::Get(ACEInputBindings::SpellSlot(11),0).Key.IsValid());
+        TestEqual(TEXT("The draft retains next monster on Equals"),ACEInputBindings::Get(EKeys::Apostrophe,0).Key,EKeys::Equals);
         ACEInputBindings::Revert();Gameplay->RefreshKeyboardOverlays();
         TestEqual(TEXT("Key editor exposes retail mappings plus a controller mapping"),Gameplay->KeyboardRows.Num(),ACEInputBindings::Actions().Num()*4);
         TestTrue(TEXT("Gamepad column has a visible heading"),Gameplay->KeyboardLabels.ContainsByPredicate([](const UTextBlock* T){return T && T->IsVisible() && T->GetText().ToString()==TEXT("Gamepad");}));
@@ -2890,6 +2938,11 @@ bool FACERetailScreenTest::RunTest(const FString& Parameters)
         };
         TFunction<void()> VerifyStackCombining = [&]()
         {
+        auto StackReply=[&](int32 Guid,int32 Count)
+        {
+            FACEBinaryWriter W;W.WriteUInt8(1);W.WriteUInt32(Guid);W.WriteUInt32(Count);W.WriteUInt32(Count);
+            FACEBinaryReader R(W.GetData());Session.HandleSetStackSize(R);
+        };
         auto RemoveStack = [&](int32 Guid)
         {
             FACEBinaryWriter Removed; Removed.WriteUInt32(uint32(Guid));
@@ -2913,14 +2966,14 @@ bool FACERetailScreenTest::RunTest(const FString& Parameters)
         RemoveStack(Stack.Guid); Client->TickInventorySort(.1f);
         TestEqual(TEXT("Source-only update cannot advance the merge"),Session.CachedC2SPackets.Num(),PendingCount);
         TestEqual(TEXT("Deleting consumed stack preserves survivor selection"),Client->GetSelectedObject().Guid,Match.Guid);
-        Session.WorldObjects[Match.Guid].StackSize=15; Client->TickInventorySort(.1f);
+        StackReply(Match.Guid,15); Client->TickInventorySort(.1f);
         TestEqual(TEXT("Server confirmation does not automatically start another operation"),Session.CachedC2SPackets.Num(),PendingCount);
         TestEqual(TEXT("Completed merge clears pending source"),Client->SortSourceGuid,0);
         Session.CachedC2SPackets.Reset();
         Client->SortInventoryItem(Client->GetSelectedObject().Guid);
         LastWire(ACEGameAction::StackableMerge,{uint32(Match.Guid),uint32(Match2.Guid),15});
         TestEqual(TEXT("Next F selects the matching stack inside the backpack"),Client->GetSelectedObject().Guid,Match2.Guid);
-        Session.WorldObjects[Match2.Guid].StackSize=35;
+        StackReply(Match2.Guid,35);
         const int32 SecondCount=Session.CachedC2SPackets.Num();
         Client->TickInventorySort(.1f);
         TestTrue(TEXT("Destination update alone still waits for source removal"),Client->SortSourceGuid!=0);
@@ -2939,7 +2992,7 @@ bool FACERetailScreenTest::RunTest(const FString& Parameters)
         LastWire(ACEGameAction::StackableMerge,{uint32(Stack.Guid),uint32(Match2.Guid),1});
         TestEqual(TEXT("Partial merge waits for server source count"),Session.WorldObjects[Stack.Guid].StackSize,5);
         TestEqual(TEXT("Partial merge waits for server target count"),Session.WorldObjects[Match2.Guid].StackSize,99);
-        Session.WorldObjects[Stack.Guid].StackSize=4;Session.WorldObjects[Match2.Guid].StackSize=100;
+        StackReply(Stack.Guid,4);StackReply(Match2.Guid,100);
         Client->TickInventorySort(.1f);
         TestEqual(TEXT("Partial merge completes without removing the remainder"),Client->SortSourceGuid,0);
 
@@ -2953,11 +3006,6 @@ bool FACERetailScreenTest::RunTest(const FString& Parameters)
         TestEqual(TEXT("Missing server confirmation times out without more inventory actions"),Session.CachedC2SPackets.Num(),0);
         Session.WorldObjects.Remove(Match.Guid);
 
-        auto StackReply=[&](int32 Guid,int32 Count)
-        {
-            FACEBinaryWriter W;W.WriteUInt8(1);W.WriteUInt32(Guid);W.WriteUInt32(Count);W.WriteUInt32(Count);
-            FACEBinaryReader R(W.GetData());Session.HandleSetStackSize(R);
-        };
         auto SentMerge=[&]()
         {
             for(const auto& Packet:Session.CachedC2SPackets)
@@ -4902,6 +4950,28 @@ bool FACERetailScreenTest::RunTest(const FString& Parameters)
         TestEqual(TEXT("DAT journal editing updates the saved page immediately"),Gameplay->JournalPages[0].Notes,FString(TEXT("Remember the Yaraq roofs.!")));
         NotesSlate->OnKeyDown(Gameplay->JournalNotes->GetCachedGeometry(),FKeyEvent(EKeys::Escape,FModifierKeysState(),0,false,0,0));
         TestEqual(TEXT("Cancelling an edit restores the saved notes too"),Gameplay->JournalPages[0].Notes,FString(TEXT("Remember the Yaraq roofs.")));
+        {
+            const int32 OriginalPages=Gameplay->JournalPages.Num();
+            CaptureScreen(TEXT("Journal135BeforeNew"),1.35f,FVector2D(120,80));
+            const auto NewPage=Manager->FindElementUnder(TEXT("JournalPage"),TEXT("NewPageButton"));
+            if(TestTrue(TEXT("New page button is enabled after journal load"),NewPage && NewPage->bActivatable && !NewPage->bGhosted))
+            {
+                const auto Origin=NewPage->GetScreenOrigin();
+                const FVector2D Point=Canvas->LayoutToViewport(FVector2D(Origin)+FVector2D(NewPage->Width,NewPage->Height)*.5);
+                const auto Geometry=Canvas->GetCachedGeometry();const auto Absolute=Geometry.LocalToAbsolute(Point);
+                Canvas->NativeOnMouseButtonDown(Geometry,FPointerEvent(0,Absolute,Absolute,{EKeys::LeftMouseButton},EKeys::LeftMouseButton,0,FModifierKeysState()));
+                Canvas->NativeOnMouseButtonUp(Geometry,FPointerEvent(0,Absolute,Absolute,{},EKeys::LeftMouseButton,0,FModifierKeysState()));
+                TestEqual(TEXT("Physical New click adds one journal page"),Gameplay->JournalPages.Num(),OriginalPages+1);
+                TestEqual(TEXT("New selects the new page"),Gameplay->JournalPageIndex,OriginalPages);
+                TestTrue(TEXT("New page has an empty notes field"),Gameplay->JournalNotes->GetText().IsEmpty());
+                Gameplay->JournalFile.Reset();Gameplay->RefreshQuestOverlays();
+                TestEqual(TEXT("New page survives reload"),Gameplay->JournalPages.Num(),OriginalPages+1);
+                Gameplay->HandleNamedClick(TEXT("FirstPageButton"));
+                TestEqual(TEXT("New preserves the previous page"),Gameplay->JournalNotes->GetText().ToString(),FString(TEXT("Remember the Yaraq roofs.")));
+                Gameplay->JournalPages.SetNum(OriginalPages);Gameplay->RefreshQuestOverlays();
+            }
+            CaptureScreen(TEXT("JournalAfterNew"));
+        }
         FString LongNotes;for(int32 Line=0;Line<60;++Line)LongNotes+=FString::Printf(TEXT("Journal line %d\n"),Line);
         Gameplay->JournalNotes->SetText(FText::FromString(LongNotes));CaptureScreen(TEXT("GameplayJournalLongNotes"));
         TestTrue(TEXT("Long DAT notes expose a scroll range"),Gameplay->JournalNotes->GetScrollOffsetOfEnd()>0);
@@ -5035,6 +5105,11 @@ bool FACERetailScreenTest::RunTest(const FString& Parameters)
                 TestFalse(TEXT("Give leaves the mouse out of Use-target mode"),Controller->bPendingUseTargeting);
                 TestFalse(TEXT("Give never sends Use or UseWithTarget"),HasAction(ACEGameAction::Use)||HasAction(ACEGameAction::UseWithTarget));
             };
+            Select(Recipient.Guid);Select(Gift.Guid);
+            Controller->PlayerInput->InputKey(FInputKeyEventArgs::CreateSimulated(EKeys::P,IE_Pressed,1.f));
+            Controller->PlayerInput->ProcessInputStack({},.016f,false);
+            Gameplay->PollAdditionalKeyboardActions(Controller);
+            TestEqual(TEXT("Retail previous-selection key restores the actual recipient"),Client->GetSelectedObject().Guid,Recipient.Guid);
             Select(Recipient.Guid);Select(Gift.Guid);Gameplay->SelectedStackAmount=7;
             Select(Gift.Guid);
             TestEqual(TEXT("Reselecting an item preserves its recipient"),Client->GetPreviousSelectedObjectGuid(),Recipient.Guid);
@@ -5159,7 +5234,12 @@ bool FACERetailScreenTest::RunTest(const FString& Parameters)
                     Gameplay->bPendingChatRefocus=false;
                 }
                 App.ClearKeyboardFocus();
-                TestTrue(TEXT("Slash opens chat from gameplay"),Controller->InputKey(
+                Controller->InputKey(FInputKeyEventArgs::CreateSimulated(EKeys::Slash,IE_Pressed,1.f));
+                TestFalse(TEXT("Retail slash selection leaves chat closed"),Gameplay->IsChatEntryFocused());
+                ACEInputBindings::BeginEdit();
+                ACEInputBindings::Set(ACEInputBindings::Action(TEXT("Chat")),1,FInputChord(EKeys::Slash));
+                ACEInputBindings::Commit();
+                TestTrue(TEXT("A custom slash binding opens chat from gameplay"),Controller->InputKey(
                     FInputKeyEventArgs::CreateSimulated(EKeys::Slash,IE_Pressed,1.f)));
                 for (TCHAR C:FString(TEXT("/help")))
                     App.ProcessKeyCharEvent(FCharacterEvent(C,FModifierKeysState(),0,false));
@@ -5168,6 +5248,7 @@ bool FACERetailScreenTest::RunTest(const FString& Parameters)
                 TestTrue(TEXT("Slash also opens chat from focused UI chrome"),Canvas->NativeOnPreviewKeyDown(
                     Canvas->GetCachedGeometry(),FKeyEvent(EKeys::Slash,FModifierKeysState(),0,false,0,0)).IsEventHandled());
                 App.ClearKeyboardFocus();
+                ACEInputBindings::BeginEdit();ACEInputBindings::Defaults();ACEInputBindings::Commit();
             }
             Session.CachedC2SPackets.Reset(); Entry->SetText(FText::GetEmpty());
             FSlateApplication::Get().SetKeyboardFocus(Entry->TakeWidget());
@@ -5391,6 +5472,44 @@ bool FACERetailScreenTest::RunTest(const FString& Parameters)
             [](UTextBlock* Label){return Label && Label->GetText().ToString().StartsWith(TEXT("Bought:"));}));
         Client->Session->House=FACEHouseInfo();
 
+        TFunction<void()> CheckVitaePanel = [&]()
+        {
+            TGuardValue<TArray<FACEActiveEnchantment>> RestoreEffects(Session.ActiveEnchantments, {});
+            TGuardValue<int32> RestoreLevel(Session.DeathLevel, 100);
+            TGuardValue<int32> RestorePool(Session.VitaeCpPool, 1000);
+            Gameplay->ShowPanelPage(TEXT("VitaePanel_Field"));
+            const auto* Body = Cast<UACERetailTextBlock>(Gameplay->VitaePanelLabel);
+            const auto* Title = Cast<UACERetailTextBlock>(Gameplay->EffectsTitleLabel);
+            if (!TestNotNull(TEXT("Vitae body"), Body) || !TestNotNull(TEXT("Vitae title"), Title)) return;
+            TestEqual(TEXT("Retail full-strength message"), Body->GetText().ToString(),
+                FString(TEXT("Your Vitae, or life force, is at full strength.")));
+            TestTrue(TEXT("Vitae title uses centered white retail lettering"),
+                Title->GetText().ToString() == TEXT("Vitae") && Title->GetTextJustification() == ETextJustify::Center
+                && Title->GetColorAndOpacity().GetSpecifiedColor() == FLinearColor::White);
+            TestTrue(TEXT("Vitae body uses the centered, wrapping retail text field"),
+                Body->GetTextJustification() == ETextJustify::Center && Body->GetRetailElement()
+                && Body->GetRetailElement()->TextVerticalJustification == 1 && !Body->GetRetailElement()->bTextOneLine);
+            CaptureScreen(TEXT("GameplayVitaeFull"));
+
+            FACEActiveEnchantment Penalty;
+            Penalty.bVitae = true;
+            Penalty.StatModValue = .95f;
+            Session.ActiveEnchantments.Add(Penalty);
+            Gameplay->HandleEnchantmentsChanged();
+            const FString BodyText = Body->GetText().ToString();
+            TestTrue(TEXT("Vitae loss, affected stats and next 1% use three retail paragraphs"),
+                BodyText.Contains(TEXT("lost 5% of your Vitae, or life force.\n\nThis means that your health, stamina, mana, and skills are temporarily reduced by 5%."))
+                && BodyText.EndsWith(FString::Printf(TEXT("\n\nYou will regain 1%% of your Vitae once you earn %s more experience."), *FText::AsNumber(192461).ToString())));
+            CaptureScreen(TEXT("GameplayVitaePenalty"), 1.35f);
+            Session.VitaeCpPool += 100;
+            Gameplay->TickRefresh();
+            TestTrue(TEXT("Open Vitae screen reflects newly earned experience"), Body->GetText().ToString().Contains(FText::AsNumber(192361).ToString()));
+            Session.ActiveEnchantments[0].StatModValue = .999f;
+            Gameplay->HandleEnchantmentsChanged();
+            TestEqual(TEXT("A penalty rounding to zero displays the recovered state"), Body->GetText().ToString(),
+                FString(TEXT("Your Vitae, or life force, is at full strength.")));
+        };
+        CheckVitaePanel();
         Gameplay->ShowPanelPage(TEXT("SocialPanel_Field"));
 		{
 			const auto SavedEnchantments=Session.ActiveEnchantments;
@@ -5521,13 +5640,32 @@ bool FACERetailScreenTest::RunTest(const FString& Parameters)
             FACEFellowshipMember Self;Self.Guid=Player.Guid;Self.Name=TEXT("Leader");Self.Level=100;Self.HealthCur=250;Self.HealthMax=500;Self.StaminaCur=300;Self.StaminaMax=400;Self.ManaCur=50;Self.ManaMax=200;
             FACEFellowshipMember Other=Self;Other.Guid=991122;Other.Name=TEXT("Fellow");
             auto& F=Session.Fellowship;F.bValid=true;F.Name=TEXT("Retail Test");F.LeaderGuid=Self.Guid;F.Members={Self,Other};
+            F.bEvenShare=true;
             Gameplay->SelectedFellowGuid=Other.Guid;Gameplay->RefreshFellowshipOverlays();Gameplay->RefreshSocialButtonLabels();
             TestEqual(TEXT("Fellowship member uses the retail two-line height"),Gameplay->FellowRowElements[0]->Height,32);
+            TestEqual(TEXT("Even split includes retail bonus beside the level"),Gameplay->FellowDetailLabels[0]->GetText().ToString(),FString(TEXT("Lv 100  XP 75%")));
+            F.bShareXP=false;Gameplay->RefreshFellowshipOverlays();
+            TestEqual(TEXT("Disabled sharing shows zero rather than the prior percentage"),Gameplay->FellowDetailLabels[0]->GetText().ToString(),FString(TEXT("Lv 100  XP 0%")));
+            F.bShareXP=true;F.bEvenShare=false;Gameplay->RefreshFellowshipOverlays();
+            TestEqual(TEXT("Equal level weighted share excludes even-share bonus"),Gameplay->FellowDetailLabels[0]->GetText().ToString(),FString(TEXT("Lv 100  XP 50%")));
+            F.Members[0].Level=10;F.Members[1].Level=15;Gameplay->RefreshFellowshipOverlays();
+            uint64 LowCost=0,HighCost=0;
+            TestTrue(TEXT("Retail level costs are available for proportional shares"),Dat->TryGetLevelExperienceCost(10,LowCost)&&Dat->TryGetLevelExperienceCost(15,HighCost)&&HighCost>LowCost);
+            TestEqual(TEXT("Level update refreshes lower-level XP share"),Gameplay->FellowDetailLabels[0]->GetText().ToString(),
+                FString::Printf(TEXT("Lv 10  XP %d%%"),int32(100.0*LowCost/(double(LowCost)+HighCost))));
+            TestEqual(TEXT("Each fellow receives their own next-level XP weight"),Gameplay->FellowDetailLabels[4]->GetText().ToString(),
+                FString::Printf(TEXT("Lv 15  XP %d%%"),int32(100.0*HighCost/(double(LowCost)+HighCost))));
+            F.Members[0]=Self;F.Members[1]=Other;F.bEvenShare=true;
+            F.Members[0].Name=TEXT("A very long fellowship character name");
+            Gameplay->RefreshFellowshipOverlays();
+            CaptureScreen(TEXT("GameplayFellowshipXPSplit"));
+            CaptureScreen(TEXT("GameplayFellowshipXPSplit135"),1.35f);
             const auto HealthMeter=Manager->FindElementUnder(TEXT("FellowsListBox"),TEXT("FellowHealth"));
             TestTrue(TEXT("Fellowship health is a live meter"),HealthMeter&&FMath::IsNearlyEqual(HealthMeter->MeterFillFraction,.5f));
             for(int32 I=2;I<9;++I){Other.Guid=991122+I;Other.Name=FString::Printf(TEXT("Fellow %d"),I+1);F.Members.Add(Other);}
             Gameplay->FellowScrollOffset=999;Gameplay->RefreshFellowshipOverlays();
             TestEqual(TEXT("Nine-member fellowship scrolls to its final member"),Gameplay->FellowRowGuids[Gameplay->FellowVisibleRows-1],F.Members.Last().Guid);
+            TestTrue(TEXT("Scrolled roster retains the retail nine-member XP percentage"),Gameplay->FellowDetailLabels[(Gameplay->FellowVisibleRows-1)*4]->GetText().ToString().EndsWith(TEXT("XP 31%")));
             Gameplay->FellowScrollOffset=0;Gameplay->RefreshFellowshipOverlays();
             TestTrue(TEXT("Leader can dismiss another member"),Gameplay->CanActivateFellowshipControl(TEXT("FellowDismissButton")));
             TestTrue(TEXT("Leader can transfer leadership"),Gameplay->CanActivateFellowshipControl(TEXT("FellowLeaderButton")));

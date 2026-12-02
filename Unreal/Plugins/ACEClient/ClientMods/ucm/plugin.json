@@ -3,8 +3,8 @@
   "id": "ucm",
   "name": "Unattended Combat Manager",
   "short_name": "UCM",
-  "version": "0.7.0",
-  "description": "UCM: automatic buffs, inventory-aware combat, vital recovery, automatic crafting, fellowship management, recorded routes and loot profiles.",
+  "version": "0.7.1",
+  "description": "Automate combat, recovery, buffs, crafting, fellowship, routes and looting.",
   "permissions": [
     "cast",
     "combat",
@@ -18,6 +18,8 @@
   "settings": [
     {"key":"auto_fellowship","label":"Manage fellowship recruitment and waiting list","type":"bool"},
     {"key":"auto_craft","label":"Craft configured supplies automatically","type":"bool"},
+    {"key":"auto_craft_ammo","label":"Craft ammunition from bundles","type":"bool"},
+    {"key":"craft_ammo_minimum","label":"Craft when ammunition is below","type":"number","min":1,"max":1000},
     {"key":"refill_summons","label":"Refill summon essences with Encapsulated Spirit","type":"bool"},
     {"key":"summon_refill_charges","label":"Refill summons at or below remaining charges","type":"number","min":0,"max":50},
     {"key":"item_mana","label":"Recharge equipped gear with filled mana stones","type":"bool"},

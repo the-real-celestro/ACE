@@ -1,5 +1,7 @@
 #include "Mods/ACEPluginSubsystem.h"
 #include "Mods/ACEPluginColor.h"
+#include "Mods/ACEPluginCatalog.h"
+#include "HAL/PlatformFileManager.h"
 #include "ACEClientSubsystem.h"
 #include "ACEPlayerController.h"
 #include "ACESession.h"
@@ -10,11 +12,6 @@
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "Serialization/JsonSerializer.h"
-#include "Audio.h"
-#include "Sound/SoundWaveProcedural.h"
-#include "Kismet/GameplayStatics.h"
-#include "Components/AudioComponent.h"
-#include "TimerManager.h"
 
 namespace
 {
@@ -75,8 +72,8 @@ TSharedPtr<FJsonObject> UACEPluginSubsystem::PublicSnapshot(FACEClientPlugin& P)
     static const TSet<FString> Lightweight={TEXT("char_strings"),TEXT("char_ints"),TEXT("char_quads"),TEXT("char_doubles"),TEXT("char_bools"),
         TEXT("inventory"),TEXT("inventory_revision"),TEXT("appraisal_revision"),TEXT("window_chrome_hidden"),TEXT("level"),TEXT("character_name"),TEXT("action_serial"),TEXT("action_error"),TEXT("last_spell"),TEXT("last_spell_confirmed"),
         TEXT("profile_name"),TEXT("waiting_action"),TEXT("log"),TEXT("panel"),TEXT("activity_failure"),TEXT("capabilities"),TEXT("automation_owner"),TEXT("action_events"),
-        TEXT("inventory_failure_serial"),TEXT("inventory_failure_item"),TEXT("inventory_failure_error"),
-        TEXT("objects"),TEXT("objects_truncated"),TEXT("selection"),TEXT("tracked_targets"),TEXT("target_effects")};
+        TEXT("inventory_failure_serial"),TEXT("inventory_failure_item"),TEXT("inventory_failure_error"),TEXT("hunt_ledger"),TEXT("supply_ledger"),
+        TEXT("objects"),TEXT("objects_truncated"),TEXT("selection"),TEXT("tracked_targets"),TEXT("target_effects"),TEXT("client_bus")};
     bool FullData=!P.SelectiveSnapshot;
     if(P.SelectiveSnapshot)for(const auto& Field:P.SnapshotFields)if(!Common->HasField(Field)&&!Lightweight.Contains(Field)){FullData=true;break;}
     auto Result=(DataAllowed&&FullData)?ItemToolsSnapshot(&P):MakeShared<FJsonObject>();
@@ -107,6 +104,37 @@ TSharedPtr<FJsonObject> UACEPluginSubsystem::PublicSnapshot(FACEClientPlugin& P)
             Result->SetNumberField(TEXT("inventory_failure_error"),Session->GetInventoryFailureError());
         }
     }
+    if(DataAllowed && P.WantsSnapshotField(TEXT("hunt_ledger")) && UpdateLedgerCharacter())
+    {
+        const double Now=FPlatformTime::Seconds();
+        const auto Recent=HuntLedger.LastFiveMinutes(Now);
+        auto Hunt=MakeShared<FJsonObject>();
+        Hunt->SetNumberField(TEXT("elapsed_seconds"),HuntLedger.Elapsed(Now));
+        Hunt->SetNumberField(TEXT("xp"),HuntLedger.XP);
+        Hunt->SetNumberField(TEXT("luminance"),HuntLedger.Lum);
+        Hunt->SetNumberField(TEXT("xp_last_five_minutes"),Recent.XP);
+        Hunt->SetNumberField(TEXT("luminance_last_five_minutes"),Recent.Lum);
+        Result->SetObjectField(TEXT("hunt_ledger"),Hunt);
+    }
+    if(DataAllowed && P.WantsSnapshotField(TEXT("supply_ledger")) && UpdateLedgerCharacter())
+    {
+        UpdateLedgers();
+        TArray<TSharedPtr<FJsonValue>> Supplies;
+        for(const auto& Supply:LedgerSupplies)
+        {
+            auto Row=MakeShared<FJsonObject>();
+            Row->SetStringField(TEXT("name"),Supply.Name);
+            Row->SetNumberField(TEXT("wcid"),uint32(Supply.ClassId));
+            Row->SetNumberField(TEXT("count"),Supply.Count);
+            Row->SetNumberField(TEXT("icon"),uint32(Supply.Icon));
+            Row->SetNumberField(TEXT("overlay"),uint32(Supply.Overlay));
+            Row->SetNumberField(TEXT("underlay"),uint32(Supply.Underlay));
+            Row->SetNumberField(TEXT("effects"),uint32(Supply.Effects));
+            Row->SetNumberField(TEXT("item_type"),uint32(Supply.ItemType));
+            Supplies.Add(MakeShared<FJsonValueObject>(Row));
+        }
+        Result->SetArrayField(TEXT("supply_ledger"),Supplies);
+    }
     if(DataAllowed && P.WantsSnapshotField(TEXT("character_name")))
         if(auto Session=GetGameInstance()->GetSubsystem<UACEClientSubsystem>()->GetSession())Result->SetStringField(TEXT("character_name"),Session->GetPlayerName());
     // Preserve the extended position (global coordinates) and merge observer data.
@@ -124,7 +152,16 @@ TSharedPtr<FJsonObject> UACEPluginSubsystem::PublicSnapshot(FACEClientPlugin& P)
     if(P.ActivityFailure){Result->SetObjectField(TEXT("activity_failure"),P.ActivityFailure);P.ActivityFailure.Reset();}
     auto Capabilities=MakeShared<FJsonObject>();for(const auto& Permission:P.Permissions)Capabilities->SetBoolField(Permission,true);
     Result->SetObjectField(TEXT("capabilities"),Capabilities);
+    if(P.Permissions.Contains(TEXT("client_messaging"))&&P.WantsSnapshotField(TEXT("client_bus")))
+        Result->SetObjectField(TEXT("client_bus"),ClientMessagingSnapshot(P));
     auto Owner=PolicyPlugin();Result->SetStringField(TEXT("automation_owner"),Owner&&Owner->Running?Owner->Id:FString());
+    if(P.IsPolicy()&&P.Running&&Owner.Get()==&P)
+    {
+        if(P.Permissions.Contains(TEXT("inventory")))ExtendUCMCraftSnapshot(Result);
+        if(P.Permissions.Contains(TEXT("combat")))ExtendUCMCombatSnapshot(Result);
+        if(P.Permissions.Contains(TEXT("fellowship"))&&P.Permissions.Contains(TEXT("say"))&&P.Permissions.Contains(TEXT("chat")))
+            Result->SetArrayField(TEXT("fellowship_tells"),FellowshipTells);
+    }
     if(P.SelectiveSnapshot)
     {
         static const TSet<FString> Required={TEXT("api"),TEXT("time"),TEXT("unix_time"),TEXT("player"),TEXT("server"),TEXT("state"),TEXT("error"),TEXT("events"),TEXT("capabilities")};
@@ -151,6 +188,7 @@ bool UACEPluginSubsystem::ApplyPublicOutput(FACEClientPlugin& P,const TSharedPtr
     if(!Permission.IsEmpty()&&!P.Permissions.Contains(Permission)){Error=TEXT("Missing permission: ")+Permission;return false;}
     if(!ApplyCompanionOutput(P,O,Error))return false;
     if(!P.Running)return true;
+    if(!ApplyClientMessaging(P,O,Error))return false;
     const TSharedPtr<FJsonObject>* Patch=nullptr;
     if(O->HasField(TEXT("profile_patch")))
     {
@@ -182,7 +220,7 @@ bool UACEPluginSubsystem::ValidatePluginUI(const TArray<TSharedPtr<FJsonValue>>&
             {Error=TEXT("UI controls need unique IDs and bounded text");return false;}Ids.Add(Id);
             if(!TArray<FString>{TEXT("text"),TEXT("button"),TEXT("checkbox"),TEXT("slider"),TEXT("number"),TEXT("input"),TEXT("select"),TEXT("color"),TEXT("progress"),TEXT("icon"),TEXT("item_icon"),TEXT("image"),TEXT("row"),TEXT("column"),TEXT("section"),TEXT("tabs"),TEXT("overlay"),TEXT("frame")}.Contains(Type))
             {Error=TEXT("Unknown UI control: ")+Type;return false;}
-            for(const TCHAR* Field:{TEXT("compact"),TEXT("auto_width"),TEXT("wrap"),TEXT("clickable"),TEXT("hide_when_pinned")})
+            for(const TCHAR* Field:{TEXT("compact"),TEXT("auto_width"),TEXT("wrap"),TEXT("ellipsis"),TEXT("clickable"),TEXT("hide_when_pinned")})
                 if(R->HasField(Field)&&!R->HasTypedField<EJson::Boolean>(Field))
                 {Error=FString(Field)+TEXT(" must be a boolean");return false;}
             for(const TCHAR* Field:{TEXT("width"),TEXT("height"),TEXT("opacity"),TEXT("min_opacity"),TEXT("period"),TEXT("rotation"),TEXT("outline"),TEXT("glow"),TEXT("scale"),TEXT("offset_x"),TEXT("offset_y")})
@@ -197,7 +235,7 @@ bool UACEPluginSubsystem::ValidatePluginUI(const TArray<TSharedPtr<FJsonValue>>&
             if(!TArray<FString>{TEXT(""),TEXT("blink"),TEXT("pulse"),TEXT("rotate")}.Contains(S(R,TEXT("effect")))){Error=TEXT("Unknown visual effect");return false;}
             if(!TArray<FString>{TEXT(""),TEXT("left"),TEXT("center"),TEXT("right")}.Contains(S(R,TEXT("align")))){Error=TEXT("Unknown text alignment");return false;}
             const FString Action=S(R,TEXT("action"));
-            if(!Action.IsEmpty()&&!TArray<FString>{TEXT("event"),TEXT("select"),TEXT("select_item"),TEXT("waypoint"),TEXT("command"),TEXT("content_folder")}.Contains(Action))
+            if(!Action.IsEmpty()&&!TArray<FString>{TEXT("event"),TEXT("select"),TEXT("select_item"),TEXT("waypoint"),TEXT("command"),TEXT("content_folder"),TEXT("sound_file")}.Contains(Action))
             {Error=TEXT("Unknown UI button action");return false;}
             if(Type==TEXT("color"))
             {
@@ -250,6 +288,9 @@ bool UACEPluginSubsystem::ClickPluginRow(const FString& Plugin,const FString& Id
     if(Type!=TEXT("button")&&!B(R,TEXT("clickable"),false)&&!R->HasField(TEXT("action")))return false;
     if(B(R,TEXT("hide_when_pinned"),false)&&IsPluginWindowChromeHidden(Plugin))return false;
     FString Error;bool Ok=true;const FString Action=S(R,TEXT("action"),TEXT("event"));
+    // The picker reports its own completion. In particular, an asynchronous
+    // Linux dialog must not produce a successful click before a file is chosen.
+    if(Action==TEXT("sound_file"))return ChoosePluginSound(*P,Id,Error);
     if(Action==TEXT("content_folder"))Ok=ChooseContentFolder(*P,Error);
     else if(Action!=TEXT("event"))
     {
@@ -312,31 +353,46 @@ bool UACEPluginSubsystem::ApplyPluginServices(FACEClientPlugin& P,const TSharedP
             Service==TEXT("force_buff")?TEXT("cast"):(Service==TEXT("window")||Service==TEXT("notice"))?TEXT("ui"):Service==TEXT("policy")?TEXT("commands"):Service==TEXT("chat")?TEXT("say"):FString();
         if(Limited)Failure=TEXT("Service rate limit; retry after 0.5 seconds");
         else if(!Permission.IsEmpty()&&!P.Permissions.Contains(Permission))Failure=TEXT("Missing permission: ")+Permission;
-        else if(Service==TEXT("content"))Ok=ContentService(P,R,Reply,Failure);
-        else if(Service==TEXT("sound")&&Op==TEXT("play"))
+        else if(Service==TEXT("resources")&&Op==TEXT("read"))
         {
-            const FString Asset=S(R,TEXT("asset"));const FString Path=P.Directory/TEXT("sounds")/Asset;
-            const int64 Bytes=IFileManager::Get().FileSize(*Path);TArray<uint8> Data;FWaveModInfo Wave;
-            if(Asset.IsEmpty()||Asset.Len()>128||Asset!=FPaths::GetCleanFilename(Asset)||Asset.Contains(TEXT(":"))||!Asset.EndsWith(TEXT(".wav"))
-                ||Bytes<=0||Bytes>1024*1024||!FFileHelper::LoadFileToArray(Data,*Path)||!Wave.ReadWaveInfo(Data.GetData(),Data.Num())
-                ||!Wave.pFormatTag||*Wave.pFormatTag!=1||!Wave.pChannels||*Wave.pChannels<1||*Wave.pChannels>2
-                ||!Wave.pBitsPerSample||*Wave.pBitsPerSample!=16||!Wave.pSamplesPerSec||*Wave.pSamplesPerSec<8000||*Wave.pSamplesPerSec>48000
-                ||!Wave.SampleDataSize||Wave.SampleDataSize%(*Wave.pChannels*2u)!=0
-                ||Wave.SampleDataSize>10u*(*Wave.pSamplesPerSec)*(*Wave.pChannels)*2u)
-                Failure=TEXT("Sound must be a bundled PCM16 mono/stereo WAV, 8-48 kHz, at most 10 seconds and 1 MiB");
-            else
+            const FString Path=FPaths::ConvertRelativePathToFull(P.Directory/TEXT("data")/Key);
+            const double Offset=N(R,TEXT("offset"));
+            if(ACEPluginCatalog::IsDataFile(Key)&&Offset>=0&&Offset<=8*1024*1024&&Offset==FMath::FloorToDouble(Offset))
             {
-                auto* Sound=NewObject<USoundWaveProcedural>(this);Sound->SetSampleRate(*Wave.pSamplesPerSec);Sound->NumChannels=*Wave.pChannels;
-                Sound->Duration=float(Wave.SampleDataSize)/(*Wave.pSamplesPerSec*Sound->NumChannels*2);Sound->bLooping=false;
-                Sound->QueueAudio(Wave.SampleDataStart,Wave.SampleDataSize);
-                if(auto* Audio=UGameplayStatics::SpawnSound2D(GetWorld(),Sound,FMath::Clamp(N(R,TEXT("volume"),1),0.,1.)))
+                bool Linked=false;
+                for(FString Test=Path;!Test.IsEmpty();)
                 {
-                    // Procedural sources otherwise remain alive generating silence.
-                    FTimerHandle Stop;GetWorld()->GetTimerManager().SetTimer(Stop,FTimerDelegate::CreateWeakLambda(Audio,[Audio](){Audio->Stop();}),Sound->Duration+.1f,false);
+                    if(ACEPluginCatalog::IsLinked(Test)){Linked=true;break;}
+                    const FString Parent=FPaths::GetPath(Test);if(Parent==Test)break;Test=Parent;
                 }
-                Ok=true;
+                TUniquePtr<FArchive> File(Linked?nullptr:IFileManager::Get().CreateFileReader(*Path));
+                if(File&&File->TotalSize()<=8*1024*1024&&Offset<=File->TotalSize())
+                {
+                    File->Seek(int64(Offset));
+                    const int32 Count=int32(FMath::Min<int64>(16384,File->TotalSize()-int64(Offset)));
+                    TArray<uint8> Bytes;Bytes.SetNumZeroed(Count+1);
+                    File->Serialize(Bytes.GetData(),Count);
+                    int32 Length=Count;
+                    if(int64(Offset)+Count<File->TotalSize())
+                    {
+                        // Read one lookahead byte to avoid splitting a UTF-8 character.
+                        File->Serialize(Bytes.GetData()+Count,1);
+                        while(Length>0&&(Bytes[Length]&0xC0)==0x80)--Length;
+                    }
+                    if(!File->IsError()&&(!Count||(Length>0&&(Bytes[0]&0xC0)!=0x80)))
+                    {
+                        FUTF8ToTCHAR Decoded(reinterpret_cast<const ANSICHAR*>(Bytes.GetData()),Length);
+                        Reply->SetStringField(TEXT("text"),FString(Decoded.Length(),Decoded.Get()));
+                        Reply->SetNumberField(TEXT("next_offset"),Offset+Length);
+                        Reply->SetBoolField(TEXT("eof"),Offset+Length==File->TotalSize());
+                        Ok=true;
+                    }
+                }
             }
+            if(!Ok)Failure=TEXT("Choose a packaged UTF-8 file in data/ and use its returned byte offset.");
         }
+        else if(Service==TEXT("content"))Ok=ContentService(P,R,Reply,Failure);
+        else if(Service==TEXT("sound"))Ok=SoundService(P,R,Reply,Failure);
         else if(Service==TEXT("profiles"))
         {
             const FString Group=S(R,TEXT("group"),TEXT("Default"));
@@ -451,7 +507,7 @@ bool UACEPluginSubsystem::ApplyPluginServices(FACEClientPlugin& P,const TSharedP
         else if(Service==TEXT("waypoint"))
         {
             if(Op==TEXT("clear")){ClearWaypoint();Ok=true;}
-            else if(Op==TEXT("set")){Ok=IsWaypointEnabled()&&SetWaypoint(S(R,TEXT("coordinates")));}
+            else if(Op==TEXT("set")){Ok=SetWaypoint(S(R,TEXT("coordinates")),true);}
         }
         else if(Service==TEXT("route")&&!P.Companion)
         {

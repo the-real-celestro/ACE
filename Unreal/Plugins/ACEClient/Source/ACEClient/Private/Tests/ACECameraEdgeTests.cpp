@@ -1,6 +1,7 @@
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Misc/AutomationTest.h"
 #include "ACECameraRetail.h"
+#include "SceneView.h"
 #include "ACEOrbitCameraBoom.h"
 #include "ACECameraSettings.h"
 #include "ACETerrainPresenterComponent.h"
@@ -26,6 +27,10 @@
 #include "InputKeyEventArgs.h"
 #include "Engine/World.h"
 #include "Framework/Application/SlateApplication.h"
+#include "Framework/Application/SlateUser.h"
+#include "Layout/WidgetPath.h"
+#include "Widgets/Layout/SBox.h"
+#include "Widgets/SVirtualWindow.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FACECameraEdgeTest,"ACE.RetailParity.CameraAndEdges",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
@@ -45,7 +50,7 @@ bool FACECameraEdgeTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("Retail 4:3 60-degree preference"),FMath::IsNearlyEqual(ACECameraRetail::HorizontalFovDegrees(4.f/3,60),62.15513f,.0001f));
     TestTrue(TEXT("Retail 16:9 default projection"),FMath::IsNearlyEqual(ACECameraRetail::HorizontalFovDegrees(16.f/9,90),83.90130f,.0001f));
     TestTrue(TEXT("Retail ultrawide 120-degree preference"),FMath::IsNearlyEqual(ACECameraRetail::HorizontalFovDegrees(21.f/9,120),99.53647f,.0001f));
-    for(float Aspect : {4.f/3,16.f/9,21.f/9}) for(float Degrees : {10.f,60.f,90.f,120.f,160.f})
+    for(float Aspect : {4.f/3,16.f/9,21.f/9,32.f/9}) for(float Degrees : {10.f,60.f,90.f,120.f,160.f})
     {
         const float Lens=ACECameraRetail::HorizontalFovDegrees(Aspect,Degrees);
         TestTrue(TEXT("Portal lens blend ends at the configured FOV"),FMath::IsNearlyEqual(ACERetailPortalAnimation::StretchFov(Lens,Aspect,1.f,true),Lens,.001f));
@@ -75,7 +80,30 @@ bool FACECameraEdgeTest::RunTest(const FString& Parameters)
             ACECameraRetail::HorizontalFovDegrees(16.f/9,120.f));
         TestTrue(TEXT("Projection keeps the calculated horizontal FOV"),Camera->bOverrideAspectRatioAxisConstraint
             && Camera->AspectRatioAxisConstraint==AspectRatio_MaintainXFOV && !Camera->bConstrainAspectRatio);
-        for (const FIntPoint Size : {FIntPoint(2048,1536),FIntPoint(1920,1080),FIntPoint(3440,1440)})
+        auto Projection = [Camera](FIntPoint Size, float Preference)
+        {
+            ACECameraRetail::ApplyFovToCamera(Camera,Size.X,Size.Y,Preference);
+            FMinimalViewInfo View;
+            Camera->GetCameraView(0.f,View);
+            FSceneViewProjectionData Data;
+            const FIntRect Rect(FIntPoint::ZeroValue,Size);
+            Data.SetViewRectangle(Rect);
+            FMinimalViewInfo::CalculateProjectionMatrixGivenViewRectangle(View,AspectRatio_MaintainYFOV,Rect,Data);
+            return Data.ProjectionMatrix;
+        };
+        for (float Preference : {10.f,60.f,90.f,120.f,160.f})
+        {
+            const auto Reference=Projection({3840,1600},Preference);
+            for (FIntPoint Size : {FIntPoint(3840,1080),FIntPoint(5120,1440),FIntPoint(7680,2160)})
+            {
+                const auto Wide=Projection(Size,Preference);
+                TestTrue(TEXT("32:9 preserves vertical framing at the chosen FOV"),
+                    FMath::IsNearlyEqual(Wide.M[1][1],Reference.M[1][1],.0001));
+                TestTrue(TEXT("32:9 extends the horizontal view in proportion to viewport width"),
+                    FMath::IsNearlyEqual(Wide.M[0][0],Reference.M[0][0]*(3840./1600.)/(32./9.),.0001));
+            }
+        }
+        for (const FIntPoint Size : {FIntPoint(2048,1536),FIntPoint(1920,1080),FIntPoint(3440,1440),FIntPoint(5120,1440)})
         {
             ACECameraRetail::ApplyFovToCamera(Camera,Size.X,Size.Y,120.f,true);
             TestEqual(TEXT("High sky view keeps the retail 120-degree preference across window shapes"),Camera->FieldOfView,
@@ -279,6 +307,40 @@ bool FACECameraEdgeTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("Releasing an inspect click preserves held keyboard movement"),Controller->IsInputKeyDown(EKeys::W));
     Controller->InputKey(FInputKeyEventArgs::CreateSimulated(EKeys::W,IE_Released,0.f));
     Controller->PlayerInput->ProcessInputStack({},1.f/60,false);
+    if (FSlateApplication::IsInitialized())
+    {
+        auto& Slate=FSlateApplication::Get();const auto User=Slate.GetCursorUser();
+        const auto SavedCaptor=User->GetCursorCaptor();const auto SavedCapturePath=User->GetCursorCaptorPath();
+        const FVector2D SavedCursor=Slate.GetCursorPos();
+        auto MapSurface=SNew(SBox).Tag(TEXT("Waypoint.MapSurface"));
+        auto Window=SNew(SVirtualWindow).Size(FVector2D(160,160));Window->SetContent(MapSurface);
+        Slate.RegisterVirtualWindow(Window);Window->SlatePrepass();
+        ON_SCOPE_EXIT
+        {
+            User->ReleaseCursorCapture();Slate.UnregisterVirtualWindow(Window);Slate.SetCursorPos(SavedCursor);
+            if(SavedCaptor&&SavedCapturePath.IsValid())User->SetCursorCaptor(SavedCaptor.ToSharedRef(),SavedCapturePath);
+        };
+        // Keep the cursor outside every window: only the captured map should
+        // block a world click or orbit after dragging beyond the minimap edge.
+        User->ReleaseCursorCapture();Slate.SetCursorPos(FVector2D(-100000,-100000));
+        TestFalse(TEXT("Map capture fixture begins outside blocking UI"),Controller->IsMouseOverBlockingUI());
+        FWidgetPath MapPath;
+        if(TestTrue(TEXT("Map pan surface has a Slate path"),Slate.GeneratePathToWidgetUnchecked(MapSurface,MapPath)))
+        {
+            TestTrue(TEXT("Map pan captures the cursor"),User->SetCursorCaptor(MapSurface,MapPath));
+            TestTrue(TEXT("Captured map blocks world input outside its bounds"),Controller->IsMouseOverBlockingUI());
+            Controller->UpdateMouseButtons(false,false,false,false);
+            Controller->UpdateMouseButtons(false,true,false,Controller->IsMouseOverBlockingUI());
+            TestFalse(TEXT("Map pan cannot arm left-drag camera orbit"),Controller->bLeftOrbitEligible);
+            Controller->UpdateMouseButtons(true,true,false,Controller->IsMouseOverBlockingUI());
+            TestFalse(TEXT("Map pan cannot start camera turning or forward movement"),Controller->bMouseLookActive||Controller->bMouseForwardActive);
+            Controller->UpdateMouseButtons(false,false,false,false);
+            User->ReleaseCursorCapture();
+            TestFalse(TEXT("Releasing map capture restores world input"),Controller->IsMouseOverBlockingUI());
+            MapSurface->SetTag(TEXT("Camera.Viewport"));User->SetCursorCaptor(MapSurface,MapPath);
+            TestFalse(TEXT("Ordinary viewport capture does not block camera input"),Controller->IsMouseOverBlockingUI());
+        }
+    }
     // Exercise wheel math without depending on the physical desktop cursor:
     // headless automation can run with that cursor over the editor's own UI.
     if (Controller->IsMouseOverBlockingUI())
@@ -407,6 +469,23 @@ bool FACECameraEdgeTest::RunTest(const FString& Parameters)
         FMath::IsNearlyEqual(Boom->TargetArmLength,SavedArm,.01f)
         && Boom->GetRelativeRotation().Equals(SavedRotation,.01) && Boom->bDoCollisionTest);
     Controller->PredictedPose.CellId=0x7D640014;
+    for (FKey HoldKey : {EKeys::F2, EKeys::Divide})
+    {
+        const FRotator Before=Boom->GetRelativeRotation();
+        for(FKey Key:{HoldKey,EKeys::Left})
+            Controller->PlayerInput->InputKey(FInputKeyEventArgs::CreateSimulated(Key,IE_Pressed,1.f));
+        Controller->PlayerInput->ProcessInputStack({},1.f/60,false);
+        Controller->UpdateOrbitCamera(1.f/60);
+        const FRotator Rotated=Boom->GetRelativeRotation();
+        TestTrue(TEXT("Held alternate camera rotates the actual camera boom"),!FMath::IsNearlyEqual(Before.Yaw,Rotated.Yaw,.01));
+        TestTrue(TEXT("Alternate camera holds instant mouse look"),Controller->bInstantMouseLookHeld);
+        Controller->PlayerInput->InputKey(FInputKeyEventArgs::CreateSimulated(HoldKey,IE_Released,0.f));
+        Controller->PlayerInput->ProcessInputStack({},1.f/60,false);
+        Controller->UpdateOrbitCamera(1.f/60);
+        TestFalse(TEXT("Releasing alternate camera releases mouse look"),Controller->bInstantMouseLookHeld);
+        TestTrue(TEXT("Still-held movement arrow stops rotating the boom"),FMath::IsNearlyEqual(Rotated.Yaw,Boom->GetRelativeRotation().Yaw,.01));
+        Controller->PlayerInput->FlushPressedKeys();
+    }
     for (const int32 FPS : {30,90})
     {
         Controller->ResetCameraToRetailDefaults(Boom);

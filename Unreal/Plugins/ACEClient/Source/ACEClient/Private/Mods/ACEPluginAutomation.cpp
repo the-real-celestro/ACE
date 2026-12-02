@@ -5,6 +5,7 @@
 #include "ACEDatSubsystem.h"
 #include "ACEPlayerController.h"
 #include "ACEInventoryRules.h"
+#include "ACEItemTools.h"
 #include "ACEEquipmentRules.h"
 #include "ACEScrollLearning.h"
 #include "ACEVendorPricing.h"
@@ -29,6 +30,35 @@ namespace
     double N(const TSharedPtr<FJsonObject>& O,const TCHAR* K,double Default=0){double V;return O&&O->TryGetNumberField(K,V)&&FMath::IsFinite(V)?V:Default;}
     FString S(const TSharedPtr<FJsonObject>& O,const TCHAR* K){FString V;if(O)O->TryGetStringField(K,V);return V;}
     bool B(const TSharedPtr<FJsonObject>& O,const TCHAR* K,bool Default=false){bool V;return O&&O->TryGetBoolField(K,V)?V:Default;}
+    // Revalidate the whole chain when the intent runs. Closed chest objects can
+    // remain in awareness, and a ViewContents refresh can revoke one member.
+    bool AccessibleForPackMove(const FACESession& Session, int32 Guid, int32 Exclude = 0)
+    {
+        TSet<int32> Seen;
+        while (Guid && Guid != Exclude && !Seen.Contains(Guid))
+        {
+            if (Session.GetTradeSelfItems().Contains(Guid) || Session.GetTradePartnerItems().Contains(Guid)) return false;
+            if (Guid == Session.GetPlayerGuid() || Guid == Session.GetOpenExternalContainerGuid()) return true;
+            const auto* Item = Session.GetWorldObjects().Find(Guid);
+            if (!Item || !Item->ContainerId || Item->WielderId || Item->ParentGuid || Item->CurrentWieldedLocation) return false;
+            // The main pack also accepts ObjectCreate inventory received after
+            // PlayerDescription. Side packs and external ViewContents keep a live list.
+            if (const auto* List = Session.GetContainerContents(Item->ContainerId); List && Item->ContainerId != Session.GetPlayerGuid())
+                if (!List->ContainsByPredicate([Guid](const FACEContainerItemRef& Ref){ return Ref.ItemGuid == Guid; })) return false;
+            Seen.Add(Guid);
+            Guid = Item->ContainerId;
+        }
+        return false;
+    }
+    int32 ItemUseCombatMode(const FACEWorldObject& Item)
+    {
+        // Healer and ManaStone accept armed use. Food temporarily animates in
+        // peace on the server, then restores its previous stance. Forcing peace
+        // here loses that stance and overrides UCM's optional kit-peace policy.
+        const bool CombatSupply=(Item.ItemType&(ACEItemType::Food|ACEItemType::ManaStone))!=0
+            ||(Item.ObjectDescriptionFlags&0x10000)!=0; // Retail Healer descriptor.
+        return CombatSupply?0:1; // Zero preserves the current/manual stance.
+    }
     FString CorpseOwnerName(FString Name)
     {
         // ACE strips administrator markers from Creature_Death's LongDesc to
@@ -47,11 +77,10 @@ namespace
     {
         return Sight.Location(Obj)+FVector(0,0,FMath::Max(15.f,BodyHeight(Dat,Obj)*.6f));
     }
-    bool CombatSight(UACEClientSubsystem* Client,UACEDatSubsystem* Dat,const FACEPosition& Player,
+    bool CombatSight(float SourceHeight,UACEDatSubsystem* Dat,const FACEPosition& Player,
         const FACEWorldObject& Target,const FACEPluginSightQuery& Sight)
     {
-        FACEWorldObject Caster;Client->GetWorldObject(Client->GetPlayerGuid(),Caster);
-        const float SourceHeight=BodyHeight(Dat,Caster),TargetHeight=BodyHeight(Dat,Target);
+        const float TargetHeight=BodyHeight(Dat,Target);
         // ACE's targeted bolts aim at 2/3 of the scaled physics height. Do not
         // aim from the camera, a fixed eye height, or a rat's stale packet pose.
         const FVector Start=Player.ToUnrealLocation()+FVector(0,0,SourceHeight*2.f/3.f);
@@ -59,7 +88,7 @@ namespace
         // UCM safety margin, not a claim to know server-only projectile templates.
         // Avoid grazing corners; keep the corridor above the floor for tiny bodies.
         const float Clearance=FMath::Min3(15.f,SourceHeight/3.f,TargetHeight/3.f);
-        return Sight.Clear(Start,End,Clearance);
+        return Sight.Clear(Start,End,Clearance,/*TargetThroughWater*/true);
     }
     TSharedPtr<FJsonObject> Pos(const FACEPosition& P)
     {
@@ -300,9 +329,10 @@ void UACEPluginSubsystem::ObserveAppraisal(const FACEAppraisalInfo& Info)
     if(Client&&Client->GetWorldObject(Info.ObjectGuid,Item))RememberEquipmentAppraisal(Item,Info);
     for(const auto& P:Plugins)if(P->WaitAction==TEXT("identify")&&P->WaitItem==Info.ObjectGuid)
     {
-        P->NextAction=FMath::Min(P->NextAction,P->ActionSentAt+.25);
+        const bool CorpseAssessment=P->IsPolicy()&&Client&&Client->GetWorldObject(Info.ObjectGuid,Item)&&Item.IsCorpse();
+        P->NextAction=FMath::Min(P->NextAction,CorpseAssessment?FPlatformTime::Seconds():P->ActionSentAt+.25);
         P->NextDecision=0;P->WaitAction.Empty();
-        if(P->IsPolicy()&&P->Running&&Info.ObjectGuid==CombatTarget)
+        if(P->IsPolicy()&&P->Running&&(Info.ObjectGuid==CombatTarget||CorpseAssessment))
         {P->NextAction=0;ScheduleDecisionWake(FPlatformTime::Seconds());}
     }
     // A slow reply can arrive after RefreshActionWait expired the ID wait.
@@ -311,6 +341,15 @@ void UACEPluginSubsystem::ObserveAppraisal(const FACEAppraisalInfo& Info)
     if(auto P=PolicyPlugin();P&&P->Running&&Info.ObjectGuid==CombatTarget
         &&P->WaitAction.IsEmpty()&&!PendingSpell&&P->NextAction<=FPlatformTime::Seconds())
     {P->NextDecision=0;ScheduleDecisionWake(FPlatformTime::Seconds());}
+    // A pipelined appraisal has no WaitAction. New data can be used on the
+    // next frame; retain any newer cast or inventory action gate.
+    if(Client&&Client->GetOpenExternalContainerGuid()&&Client->GetWorldObject(Info.ObjectGuid,Item)
+        &&Item.ContainerId==Client->GetOpenExternalContainerGuid())
+        if(auto P=PolicyPlugin();P&&P->Running)
+        {
+            P->NextDecision=0;
+            ScheduleDecisionWake(FMath::Max(P->NextDecision,P->NextAction));
+        }
 }
 void UACEPluginSubsystem::UnbindCombatEvents()
 {
@@ -320,16 +359,46 @@ void UACEPluginSubsystem::UnbindCombatEvents()
         S->OnObjectDeleted.Remove(TargetDeletedHandle);S->OnObjectCreated.Remove(TargetCreatedHandle);
         S->OnVitalsUpdated.Remove(CombatVitalsHandle);
         S->OnPositionUpdate.Remove(FollowPositionHandle);
+        S->OnAttackDone.Remove(AttackDoneHandle);
+        S->OnInventoryStateChanged.Remove(InventoryStateHandle);
     }
 }
 void UACEPluginSubsystem::WakeCombatDecision()
 {
     auto P=PolicyPlugin();if(!P||!P->Running)return;
-    // Physical attack's retry throttle is not a server action lock. Release
-    // only that delay; casts, inventory transfers and equipment still wait.
+    // Events can reconsider the target immediately without acknowledging a
+    // pending cast, inventory transfer or equipment change.
     if(PhysicalAttackOwner==P->Id&&P->WaitAction.IsEmpty()&&!PendingSpell
-        &&(P->NextAction==PhysicalAttackNextSendAt||P->NextAction<=FPlatformTime::Seconds()))P->NextAction=0;
+        &&P->NextAction<=FPlatformTime::Seconds())P->NextAction=0;
     P->NextDecision=0;ScheduleDecisionWake(FPlatformTime::Seconds());
+}
+void UACEPluginSubsystem::ObserveAttackDone(uint32 Error)
+{
+    auto P=PolicyPlugin();if(!P||!P->Running)return;
+    auto* C=GetGameInstance()->GetSubsystem<UACEClientSubsystem>();
+    // AttackDone(0) with repeat enabled starts the next power/accuracy refill.
+    // A terminal result (or a single attack) is immediately eligible for retry.
+    // Never periodically resend an attack that the server is still repeating.
+    if(PhysicalAttackOwner==P->Id&&(Error||!C->IsCharacterOptionSet(0x00)))
+    {PhysicalAttackOwner.Empty();PhysicalAttackTarget=0;}
+    if(CombatTarget||P->CombatTransitionIntent)WakeCombatDecision();
+}
+void UACEPluginSubsystem::ObserveInventoryStateChanged()
+{
+    if(auto Items=Find(TEXT("itemtools"));Items&&Items->Running&&S(Items->Profile,TEXT("mode"))==TEXT("merge"))
+    {
+        Items->NextDecision=0;
+        ScheduleDecisionWake(FPlatformTime::Seconds());
+    }
+    auto P=PolicyPlugin();if(!P||!P->Running)return;
+    const bool Waiting=!P->WaitAction.IsEmpty()||P->CombatTransitionIntent.IsValid();
+    RefreshActionWait(*P);
+    auto* C=GetGameInstance()->GetSubsystem<UACEClientSubsystem>();FACEWorldObject Container;
+    if(Waiting||(C->GetWorldObject(C->GetOpenExternalContainerGuid(),Container)&&Container.IsCorpse()))
+    {
+        P->NextDecision=0;
+        ScheduleDecisionWake(FPlatformTime::Seconds());
+    }
 }
 void UACEPluginSubsystem::ReleaseCombatTarget(int32 Guid)
 {
@@ -351,7 +420,7 @@ void UACEPluginSubsystem::ReleaseCombatTarget(int32 Guid)
     WakeCombatDecision();if(CombatTarget==Guid)CombatTarget=0;
     if(P&&P->WaitAction==TEXT("identify")&&P->WaitItem==Guid)
     {P->WaitAction.Empty();P->NextAction=0;}
-    if(PhysicalAttackTarget==Guid){PhysicalAttackTarget=0;PhysicalAttackOwner.Empty();PhysicalAttackNextSendAt=0;}
+    if(PhysicalAttackTarget==Guid){PhysicalAttackTarget=0;PhysicalAttackOwner.Empty();}
     // Do not clear PendingSpell: its untagged UseDone still belongs to that
     // cast. A death event can arrive while a projectile or recoil is active.
 }
@@ -422,6 +491,14 @@ void UACEPluginSubsystem::ObserveTargetCreated(const FACEWorldObject& Object)
         CorpseFirstSeen.Add(Object.Guid,FPlatformTime::Seconds());
         if(LastCombatDeath&&FPlatformTime::Seconds()-N(LastCombatDeath,TEXT("time"))<8)WakeCombatDecision();
     }
+    else if(Object.IsAttackable()&&!Object.bIsPlayer&&!Object.PetOwnerId&&!Object.bDying
+        &&!Object.ContainerId&&!Object.WielderId&&!Object.bAppearanceOnlyUpdate&&!Object.bAttachmentOnlyUpdate)
+    {
+        // A newly visible opponent should not wait for the idle maintenance
+        // poll. The ordinary policy still checks LOS, range, rules and recovery;
+        // this wake cannot bypass a cast or an inventory transaction.
+        WakeCombatDecision();
+    }
     // VT fo retains opened corpse IDs across Stop and visibility releases,
     // but a new corpse at a different position can reuse an old ID.
     if(const auto* Record=OpenedCorpses.Find(Object.Guid);Record&&Object.bHasPosition)
@@ -433,6 +510,9 @@ void UACEPluginSubsystem::ObserveTargetCreated(const FACEWorldObject& Object)
 }
 void UACEPluginSubsystem::ObserveCombatVitals(const FACEPlayerVitals& Vitals)
 {
+    // Combat-mode confirmations share this event even if HP/stamina/mana did
+    // not change. Resume the queued attack/equipment action on the next frame.
+    if(auto P=PolicyPlugin();P&&P->Running&&P->CombatTransitionIntent)WakeCombatDecision();
     const FIntVector Current(Vitals.Health,Vitals.Stamina,Vitals.Mana);
     if(Current==LastCombatVitals)return;
     LastCombatVitals=Current;
@@ -519,6 +599,15 @@ void UACEPluginSubsystem::ObserveUseDone(uint32 Error)
         ScheduleDecisionWake(BuffRetryAt);return;
     }
     CompletePendingAction(Error);
+    // Corpse UseDone can trail the contents/pickup update. Resume promptly
+    // once the real use lock clears; this does not acknowledge a transfer.
+    if(auto P=PolicyPlugin();P&&P->Running)
+    {
+        auto* Client=GetGameInstance()->GetSubsystem<UACEClientSubsystem>();FACEWorldObject Container;
+        if(P->WaitAction==TEXT("loot")||P->WaitAction==TEXT("open_corpse")
+            ||(Client->GetWorldObject(Client->GetOpenExternalContainerGuid(),Container)&&Container.IsCorpse()))
+        {P->NextDecision=0;ScheduleDecisionWake(FPlatformTime::Seconds());}
+    }
 }
 void UACEPluginSubsystem::CompleteConfirmedBuff()
 {
@@ -536,11 +625,11 @@ void UACEPluginSubsystem::CompletePendingAction(uint32 Error)
     // UseDone releases the caster even while a launched projectile is still
     // travelling. Damage/enchantment confirmation is tracked separately.
     // Wake on the next frame like VT's SchedulePoke, rather than adding up to
-    // half a second from the idle ticker. Fizzles/rejections retain backoff.
+    // half a second from the idle ticker. Rejections also return control to
+    // policy immediately, where bounded failure/retry handling lives.
     if(PendingSpell)if(auto Owner=Find(PendingSpellOwner))
     {
-        const bool Completed=!PendingSpellFizzled&&!Error;
-        Owner->NextAction=FMath::Min(Owner->NextAction,Completed?FPlatformTime::Seconds():PendingSpellAt+.5);
+        Owner->NextAction=FMath::Min(Owner->NextAction,FPlatformTime::Seconds());
         Owner->NextDecision=0;
         if(Owner->Running)ScheduleDecisionWake(Owner->NextAction);
     }
@@ -626,21 +715,24 @@ void UACEPluginSubsystem::CompletePendingAction(uint32 Error)
     PendingSpellItemConfirmations.Empty();
     PendingSpellRecoveryConfirmations.Empty();
 }
-void UACEPluginSubsystem::RecordCombatOutcome(bool Hit)
+void UACEPluginSubsystem::RecordCombatOutcome(bool Hit,bool MissileOutOfRange)
 {
     auto P=Find(PhysicalAttackOwner);auto* C=GetGameInstance()->GetSubsystem<UACEClientSubsystem>();
     const double Now=FPlatformTime::Seconds();FACEWorldObject Target;
     if(!P||!P->Running||!PhysicalAttackTarget||Now>PhysicalAttackUntil
         ||C->GetSelectedObject().Guid!=PhysicalAttackTarget||!C->GetWorldObject(PhysicalAttackTarget,Target))return;
-    AddCombatOutcome(PhysicalAttackTarget,Hit);
+    if(MissileOutOfRange && (PhysicalAttackMode!=4 || PendingSpell || !Target.bHasPosition))return;
+    const double Distance=MissileOutOfRange?FVector::Distance(C->GetPlayerPosition().ToUnrealLocation(),Target.Position.ToUnrealLocation())/100.:-1.;
+    AddCombatOutcome(PhysicalAttackTarget,Hit,false,0,0,Distance);
 }
-void UACEPluginSubsystem::AddCombatOutcome(int32 Target,bool Hit,bool Unhittable,int32 Spell,int32 Damage)
+void UACEPluginSubsystem::AddCombatOutcome(int32 Target,bool Hit,bool Unhittable,int32 Spell,int32 Damage,double RejectedDistance)
 {
     auto E=MakeShared<FJsonObject>();E->SetNumberField(TEXT("serial"),++CombatOutcomeSerial);
     E->SetNumberField(TEXT("target"),uint32(Target));E->SetBoolField(TEXT("hit"),Hit);E->SetBoolField(TEXT("unhittable"),Unhittable);
     E->SetNumberField(TEXT("time"),FPlatformTime::Seconds());
     if(Spell)E->SetNumberField(TEXT("spell"),Spell);
     if(Damage>0)E->SetNumberField(TEXT("damage"),Damage);
+    if(RejectedDistance>=0)E->SetNumberField(TEXT("missile_rejected_distance"),RejectedDistance);
     CombatOutcomes.Add(MakeShared<FJsonValueObject>(E));if(CombatOutcomes.Num()>128)CombatOutcomes.RemoveAt(0);
 }
 void UACEPluginSubsystem::ExpireOffensiveCasts(double Now)
@@ -731,14 +823,16 @@ void UACEPluginSubsystem::RefreshAutomationData()
     auto* C=GetGameInstance()->GetSubsystem<UACEClientSubsystem>();auto Session=C->GetSession();
     if(!Session || C->GetSessionState()!=EACESessionState::InWorld)
     {
+        PluginWaypoint.Reset();
         SaveItemBuffTimers();SaveEquipmentAppraisals();EquipmentAssessments.Empty();ActionOutcomes.Empty();FellowshipTells.Reset();UCMCraft.Reset();UCMServicesProfile.Reset();FellowshipManagerStatus.Empty();
         CombatTarget=0;DefeatedTargets.Empty();LastCombatDeath.Reset();LastCombatVitals=FIntVector(-1,-1,-1);
         ConfirmedBuffAckAt=BuffRetryAt=0;ConfirmedBuffOwner.Empty();DeferredBuffIntent.Reset();DeferredBuffOwner.Empty();PendingBuffResultDriven=false;
-        DataPlayer=0;Appraisals.Empty();TargetAppraisalTimes.Empty();TargetHealthSamples.Empty();CorpseFirstSeen.Empty();LootedCorpses.Empty();OpenedCorpses.Empty();AppraisalRequests.Empty();ItemBuffs.Empty();CachedInventory.Empty();CachedInventoryIndices.Empty();DirtyInventoryAppraisals.Empty();ClearBuffRequests();
+        DataPlayer=0;Appraisals.Empty();TargetAppraisalTimes.Empty();TargetHealthSamples.Empty();CorpseFirstSeen.Empty();LootedCorpses.Empty();OpenedCorpses.Empty();AppraisalRequests.Empty();ItemBuffs.Empty();CachedInventory.Empty();CachedInventoryArray.Reset();CachedInventoryIndices.Empty();DirtyInventoryAppraisals.Empty();ClearBuffRequests();
         PendingSpell=0;PendingSpellOwner.Empty();FastCastOwner.Empty();OptionalCastOwner.Empty();PendingManaRefresh=false;PendingResourceRefresh.Empty();Debuffs.Empty();PendingDebuffCasts.Empty();OffensiveCasts.Empty();InventoryRevision=MAX_uint64;C->BackgroundAppraisals.Empty();return;
     }
     if(DataPlayer!=C->GetPlayerGuid()||DataServer!=C->GetServerName()||ObservedSession.Pin()!=Session)
     {
+        PluginWaypoint.Reset();
         FellowshipTells.Reset();UCMCraft.Reset();UCMServicesProfile.Reset();FellowshipManagerStatus.Empty();
         SaveItemBuffTimers();SaveEquipmentAppraisals();
         UnbindCombatEvents();CombatTarget=0;DefeatedTargets.Empty();LastCombatDeath.Reset();LastCombatVitals=FIntVector(-1,-1,-1);
@@ -755,11 +849,13 @@ void UACEPluginSubsystem::RefreshAutomationData()
         TargetDeletedHandle=Session->OnObjectDeleted.AddUObject(this,&UACEPluginSubsystem::ObserveTargetDeleted);
         TargetCreatedHandle=Session->OnObjectCreated.AddUObject(this,&UACEPluginSubsystem::ObserveTargetCreated);
         CombatVitalsHandle=Session->OnVitalsUpdated.AddUObject(this,&UACEPluginSubsystem::ObserveCombatVitals);
+        AttackDoneHandle=Session->OnAttackDone.AddUObject(this,&UACEPluginSubsystem::ObserveAttackDone);
+        InventoryStateHandle=Session->OnInventoryStateChanged.AddUObject(this,&UACEPluginSubsystem::ObserveInventoryStateChanged);
         PhysicalAttackTarget=0;PhysicalAttackOwner.Empty();CombatOutcomes.Empty();OffensiveCasts.Empty();ActionOutcomes.Empty();
         TellHandle=Session->OnPlayerTell.AddUObject(this,&UACEPluginSubsystem::ObservePlayerTell);ClearBuffRequests();
         DataPlayer=C->GetPlayerGuid();DataServer=C->GetServerName();NextAppraisalScan=0;Appraisals.Empty();TargetAppraisalTimes.Empty();TargetHealthSamples.Empty();CachedSpeciesNames.Reset();CorpseFirstSeen.Empty();LootedCorpses.Empty();OpenedCorpses.Empty();AppraisalRequests.Empty();ItemBuffs.Empty();
         LoadItemBuffTimers();LoadEquipmentAppraisals();
-        CachedInventory.Empty();CachedInventoryIndices.Empty();DirtyInventoryAppraisals.Empty();
+        CachedInventory.Empty();CachedInventoryArray.Reset();CachedInventoryIndices.Empty();DirtyInventoryAppraisals.Empty();
         PendingSpell=0;PendingSpellOwner.Empty();FastCastOwner.Empty();OptionalCastOwner.Empty();PendingResourceRefresh.Empty();PendingManaRefresh=false;Debuffs.Empty();PendingDebuffCasts.Empty();InventoryRevision=MAX_uint64;++DataRevision;C->BackgroundAppraisals.Empty();
     }
     ExpireOffensiveCasts(FPlatformTime::Seconds());
@@ -932,6 +1028,39 @@ void UACEPluginSubsystem::UpdateRouteVisibility(const FACEPosition& Position,
     if(!Pending)RouteVisibilityOffset=0;
 }
 
+TOptional<FACEPosition> UACEPluginSubsystem::FindRouteShortcut(const FACEPosition& Position, const FACEPosition& Anchor,
+    const FACEPosition& Destination, const FACEPluginSightQuery& Sight) const
+{
+    const auto Connected=[](const FACEPosition& A,const FACEPosition& B)
+    {
+        const uint32 ACell=uint32(A.CellId),BCell=uint32(B.CellId);
+        return A.IsValid()&&B.IsValid()&&((ACell>>16)==(BCell>>16)||((ACell&0xffff)<0x100&&(BCell&0xffff)<0x100));
+    };
+    if(!Connected(Position,Destination)||!Connected(Anchor,Destination))return {};
+
+    const FVector From=Position.ToUnrealLocation(), Start=Anchor.ToUnrealLocation(), End=Destination.ToUnrealLocation();
+    FACEPluginRouteGround Ground(*GetWorld(),2500);
+    const auto Walkable=[&](const FVector& A,const FVector& B)
+    {
+        return FVector::DistSquared(A,B)<=FMath::Square(40000.)&&Ground.CanQueryPath(A,B)&&Ground.Reachable(A,B,Sight,20.f);
+    };
+    if(Walkable(From,End))return Destination;
+
+    // Check both the approach and the remaining leg. A route on another floor
+    // or behind a closed door can have the same horizontal coordinates.
+    const FVector Leg=End-Start;
+    const double LengthSquared=Leg.SizeSquared2D();
+    if(LengthSquared<=KINDA_SMALL_NUMBER)return {};
+    const FVector Offset=From-Start;
+    const double Parameter=FMath::Clamp((Offset.X*Leg.X+Offset.Y*Leg.Y)/LengthSquared,0.,1.);
+    if(Parameter>=1.)return {};
+    FVector Join;
+    if(!Ground.Sample(Start+Leg*Parameter,Join)||!Walkable(From,Join)||!Walkable(Join,End))return {};
+    FACEPosition Result=Anchor;
+    Result.SetLocationFromUnreal(Join);
+    return Connected(Position,Result)?TOptional<FACEPosition>(Result):TOptional<FACEPosition>();
+}
+
 TSharedPtr<FJsonValue> UACEPluginSubsystem::PluginItemSnapshot(const FACEWorldObject& Item)
 {
     auto* C=GetGameInstance()->GetSubsystem<UACEClientSubsystem>();
@@ -943,6 +1072,7 @@ TSharedPtr<FJsonValue> UACEPluginSubsystem::PluginItemSnapshot(const FACEWorldOb
     J->SetNumberField(TEXT("object_class"),ACEVTObjectClass::Classify(Item));
     J->SetNumberField(TEXT("material"),Item.MaterialType);J->SetNumberField(TEXT("value"),Item.Value);J->SetNumberField(TEXT("count"),FMath::Max(1,Item.StackSize));
     J->SetNumberField(TEXT("max_stack"),Item.MaxStackSize);J->SetNumberField(TEXT("container"),uint32(Item.ContainerId));
+    J->SetNumberField(TEXT("placement"),Item.PlacementPosition);
     J->SetNumberField(TEXT("spell"),Item.SpellDID);
     if(ACEVTObjectClass::Classify(Item)==42&&Item.SpellDID)
     {
@@ -965,6 +1095,7 @@ TSharedPtr<FJsonValue> UACEPluginSubsystem::PluginItemSnapshot(const FACEWorldOb
     const bool Equipped=C->GetPlayerGuid()!=0 && (Item.WielderId==C->GetPlayerGuid() || (Item.CurrentWieldedLocation && Item.ParentGuid==C->GetPlayerGuid()));
     J->SetBoolField(TEXT("equipped"),Equipped);J->SetNumberField(TEXT("ammo_type"),Item.AmmoType);
     J->SetBoolField(TEXT("resource_available"),LootItemAvailable(C,Item));
+    if(Item.ValidLocations&0x800000)J->SetBoolField(TEXT("ammo_available"),Equipped||LootItemAvailable(C,Item,true));
     if(Item.ObjectDescriptionFlags&0x20000)J->SetBoolField(TEXT("lockpick_available"),LootItemAvailable(C,Item,true)&&Item.Structure>0);
     // Retention protects against destructive donor use, not releasing stored
     // mana. Both the supply and containing packs must remain outside trade.
@@ -1185,18 +1316,24 @@ void UACEPluginSubsystem::ExtendSnapshot(const TSharedPtr<FJsonObject>& Out)
     if(LastCombatDeath)Out->SetObjectField(TEXT("combat_death"),LastCombatDeath);
     else Out->RemoveField(TEXT("combat_death"));
     Out->SetNumberField(TEXT("portal_serial"),MetaPortalSerial);Out->SetArrayField(TEXT("portal_events"),MetaPortalEvents);Out->SetBoolField(TEXT("portal_space"),MetaPortalSpace);
-    Out->SetNumberField(TEXT("selected"),uint32(C->GetSelectedObject().Guid));Out->SetNumberField(TEXT("vendor"),uint32(C->GetOpenVendorGuid()));
+    const auto& Selection=Session->GetSelectedObject();
+    Out->SetNumberField(TEXT("selected"),uint32(Selection.Guid));Out->SetNumberField(TEXT("vendor"),uint32(C->GetOpenVendorGuid()));
     FACEWorldObject Vendor;
     TArray<TSharedPtr<FJsonValue>> Stock;
     TArray<TSharedPtr<FJsonValue>> Notes;
     int64 Pyreals=0;
     if(C->GetOpenVendorGuid()&&C->GetWorldObject(C->GetOpenVendorGuid(),Vendor))
     {
+        const auto Space=ACEItemTools::VendorSpace(C);
+        Out->SetNumberField(TEXT("vendor_free_slots"),Space.ItemSlots);
+        Out->SetNumberField(TEXT("vendor_coin_stack"),Space.CoinStack);
         Out->SetStringField(TEXT("vendor_name"),Vendor.Name);Out->SetNumberField(TEXT("vendor_wcid"),Vendor.WeenieClassId);
         for(const auto& Item:C->GetVendorMerchandise())
         {
             auto J=MakeShared<FJsonObject>();J->SetNumberField(TEXT("id"),uint32(Item.Guid));J->SetNumberField(TEXT("wcid"),Item.WeenieClassId);
             J->SetStringField(TEXT("name"),ACERetailObjectNames::Name(Item));J->SetNumberField(TEXT("limit"),ACEInventoryRules::VendorPurchaseLimit(Item));
+            J->SetNumberField(TEXT("room"),Space.PurchaseRoom(Item));
+            if(ACEItemTools::IsMMD(Item))J->SetBoolField(TEXT("mmd"),true);
             J->SetNumberField(TEXT("unit_value"),FMath::Max(0,Item.Value)/FMath::Max(1,Item.StackSize));
             J->SetNumberField(TEXT("sell_rate"),Item.ItemType==ACEItemType::PromissoryNote?1.15:double(C->GetVendorSellRate()));
             Stock.Add(MakeShared<FJsonValueObject>(J));
@@ -1221,6 +1358,10 @@ void UACEPluginSubsystem::ExtendSnapshot(const TSharedPtr<FJsonObject>& Out)
     Out->SetArrayField(TEXT("vendor_trade_notes"),Notes);
     Out->SetBoolField(TEXT("vendor_uses_pyreals"),Session->VendorUsesPyreals());
     Out->SetNumberField(TEXT("pyreals"),double(Pyreals));
+    // Match the retail vendor UI, including custom-server balances advertised
+    // through CoinValue or a virtual alternate-currency purse. Physical stacks
+    // alone cannot tell the policy what this vendor will accept.
+    Out->SetNumberField(TEXT("vendor_purchase_funds"),C->GetOpenVendorGuid()?Session->GetVendorPurchaseFunds():0);
     int32 Encumbrance=0;Session->TryGetPlayerEncumbrance(Encumbrance);
     Out->SetNumberField(TEXT("burden_percent"),100.*FMath::Max(0,Encumbrance)/(FMath::Max(1,V.GetBuffedStrength())*(150.+30.*FMath::Clamp(V.CarryingCapacityAugs,0,5))));Out->SetNumberField(TEXT("level"),V.Level);
     auto CharStrings=MakeShared<FJsonObject>();for(const auto& Pair:V.QualityStrings)CharStrings->SetStringField(FString::FromInt(Pair.Key),Pair.Value);FACEWorldObject PlayerObject;
@@ -1313,6 +1454,12 @@ void UACEPluginSubsystem::ExtendSnapshot(const TSharedPtr<FJsonObject>& Out)
     Out->SetObjectField(TEXT("species_names"),CachedSpeciesNames);
     Out->SetBoolField(TEXT("container_is_corpse"),C->GetWorldObject(C->GetOpenExternalContainerGuid(),Container)&&Container.IsCorpse());
     TArray<TSharedPtr<FJsonValue>> Targets,Corpses,Contents,RouteObjects;bool OwnedPet=false;TSet<int32> ArmoredParents;
+    const int32 OpenContainer = Session->GetOpenExternalContainerGuid();
+    const auto* ExpectedContents = Session->GetContainerContents(OpenContainer);
+    TSet<int32> ListedItems;
+    if (ExpectedContents)
+        for (const auto& Ref : *ExpectedContents) ListedItems.Add(Ref.ItemGuid);
+    TArray<int32> StoragePacks;
     for(const auto& Pair:Session->GetWorldObjects())
     {
         const auto& Obj=Pair.Value;
@@ -1327,7 +1474,13 @@ void UACEPluginSubsystem::ExtendSnapshot(const TSharedPtr<FJsonObject>& Out)
             && !DefeatedTargets.Contains(Obj.Guid)
             && FVector::DistSquared(Obj.Position.ToUnrealLocation(),P.ToUnrealLocation())<=FMath::Square(24000.))OwnedPet=true;
         if(Obj.IsCorpse()&&!CorpseFirstSeen.Contains(Obj.Guid))CorpseFirstSeen.Add(Obj.Guid,Now);
-        if(C->GetOpenExternalContainerGuid() && Obj.ContainerId==C->GetOpenExternalContainerGuid()){Contents.Add(ItemJson(Obj));continue;}
+        if(OpenContainer && Obj.ContainerId==OpenContainer)
+        {
+            if (ExpectedContents && !ListedItems.Contains(Obj.Guid)) continue;
+            Contents.Add(ItemJson(Obj));
+            if (Obj.ItemsCapacity != 0) StoragePacks.Add(Obj.Guid);
+            continue;
+        }
         if(!Obj.IsSelectableWorldObject() || FVector::DistSquared(Obj.Position.ToUnrealLocation(),P.ToUnrealLocation())>FMath::Square(24000.))continue;
         const bool Monster=Obj.IsAttackable()&&!Obj.bIsPlayer&&!Obj.PetOwnerId&&(Obj.ItemType&ACEItemType::Creature);
         if(!Monster&&!Obj.IsCorpse())
@@ -1357,8 +1510,11 @@ void UACEPluginSubsystem::ExtendSnapshot(const TSharedPtr<FJsonObject>& Out)
             J->SetNumberField(TEXT("attack_height"),ACEPluginCombat::AttackHeight(*Dat,Obj,P));
             J->SetArrayField(TEXT("preferred_elements"),ACEPluginCombat::PreferredElements(Obj.Name));
             J->SetNumberField(TEXT("angle"),FMath::Abs(FMath::FindDeltaAngleDegrees(N(Out,TEXT("heading")),double(Delta.Rotation().Yaw))));
-            if(C->GetSelectedObject().Guid==Obj.Guid&&C->GetSelectedObject().bShowHealth&&C->GetSelectedObject().HealthFraction<=0)continue;
-            if(C->GetSelectedObject().Guid==Obj.Guid&&C->GetSelectedObject().bShowHealth)J->SetNumberField(TEXT("health_fraction"),C->GetSelectedObject().HealthFraction);
+            if(Selection.Guid==Obj.Guid && Selection.bShowHealth)
+            {
+                if(Selection.HealthFraction<=0)continue;
+                J->SetNumberField(TEXT("health_fraction"),Selection.HealthFraction);
+            }
             auto Resist=MakeShared<FJsonObject>();const auto* A=Appraisals.Find(Obj.Guid);
             J->SetBoolField(TEXT("identified"),A&&A->bSuccess);
             // A failed background assessment has already answered. Use the
@@ -1411,17 +1567,28 @@ void UACEPluginSubsystem::ExtendSnapshot(const TSharedPtr<FJsonObject>& Out)
     Targets.Sort(Sort);Corpses.Sort(Sort);RouteObjects.Sort(Sort);
     Contents.Sort([](const auto& A,const auto& B){return N(A->AsObject(),TEXT("id"))<N(B->AsObject(),TEXT("id"));});
     bool Ready=true;
-    if(C->GetOpenExternalContainerGuid())
+    if(OpenContainer)
     {
-        const auto* Expected=Session->GetContainerContents(C->GetOpenExternalContainerGuid());
-        Ready=Expected!=nullptr;
-        if(Expected)for(const auto& Ref:*Expected)
+        Ready=ExpectedContents!=nullptr;
+        if(ExpectedContents)for(const auto& Ref:*ExpectedContents)
         {
             FACEWorldObject Item;
             if(!C->GetWorldObject(Ref.ItemGuid,Item)||Item.Name.IsEmpty()||!Item.WeenieClassId){Ready=false;break;}
         }
     }
     Out->SetBoolField(TEXT("contents_ready"),Ready);
+    // Keep contents direct: corpse policies use its size to decide when to close.
+    TArray<TSharedPtr<FJsonValue>> PackContents;
+    for (int32 Pack : StoragePacks)
+    {
+        if (!AccessibleForPackMove(*Session, Pack)) continue;
+        TArray<int32> Items;
+        Session->GetPackItemGuids(Pack, Items);
+        for (int32 Guid : Items)
+            if (const auto* Item = Session->GetWorldObjects().Find(Guid); Item && Item->ContainerId == Pack)
+                PackContents.Add(ItemJson(*Item));
+    }
+    Out->SetArrayField(TEXT("external_pack_contents"),MoveTemp(PackContents));
     if(Targets.Num()>128)Targets.SetNum(128);if(Corpses.Num()>64)Corpses.SetNum(64);if(RouteObjects.Num()>256)RouteObjects.SetNum(256);
     for(const auto& Value:Targets)Value->AsObject()->SetBoolField(TEXT("has_shield"),ArmoredParents.Contains(int32(uint32(N(Value->AsObject(),TEXT("id"))))));
     if(UWorld* World=GetWorld())
@@ -1443,11 +1610,38 @@ void UACEPluginSubsystem::ExtendSnapshot(const TSharedPtr<FJsonObject>& Out)
             }
         }
         Out->SetNumberField(TEXT("movement_blocked_serial"),MovementBlockedSerial);
-        if(auto UCM=PolicyPlugin();UCM&&UCM->Running&&bRouteJoinRequested)
+        if(auto UCM=PolicyPlugin();UCM&&UCM->Running)
         {
+            Out->SetBoolField(TEXT("route_shortcuts"),true);
             const TArray<TSharedPtr<FJsonValue>>* Route=nullptr;
             if((RuntimeRoute?RuntimeRoute:UCM->Profile)->TryGetArrayField(TEXT("route"),Route))
-                UpdateRouteVisibility(P,*Route,Sight,Out);
+            {
+                if(bRouteJoinRequested)UpdateRouteVisibility(P,*Route,Sight,Out);
+                if(RouteShortcutAnchor)
+                {
+                    Out->SetBoolField(TEXT("route_shortcut_checked"),true);
+                    if(Route->IsValidIndex(RoutePoint-1))
+                    {
+                        const auto Waypoint=(*Route)[RoutePoint-1]->AsObject();
+                        const bool Legacy=B(Waypoint,TEXT("legacy"));
+                        if(!Legacy||B(Waypoint,TEXT("walk_first")))
+                        {
+                            FACEPosition Destination;
+                            Destination.CellId=int32(uint32(N(Waypoint,TEXT("cell"))));
+                            Destination.Location=FVector(N(Waypoint,TEXT("x")),N(Waypoint,TEXT("y")),N(Waypoint,TEXT("z")));
+                            // Imported coordinate routes may encode an indoor waypoint in outdoor cells.
+                            if(Legacy&&Destination.IsValid()&&(uint32(P.CellId)&0xffff)>=0x100)
+                            {
+                                const FVector WorldPosition=Destination.ToUnrealLocation();
+                                Destination.CellId=P.CellId;
+                                Destination.SetLocationFromUnreal(WorldPosition);
+                            }
+                            if(const auto Shortcut=FindRouteShortcut(P,*RouteShortcutAnchor,Destination,Sight))
+                                Out->SetObjectField(TEXT("route_shortcut"),Pos(*Shortcut));
+                        }
+                    }
+                }
+            }
         }
         for(const auto& Value:Members)
         {
@@ -1458,11 +1652,12 @@ void UACEPluginSubsystem::ExtendSnapshot(const TSharedPtr<FJsonObject>& Out)
                 J->SetBoolField(TEXT("line_of_sight"),Sight.Clear(Eye,SightPoint(Dat,Obj,Sight)));
             }
         }
+        const float SourceHeight=BodyHeight(Dat,PlayerObject);
         for(auto* List:{&Targets,&Corpses})for(const auto& Value:*List)
         {
-            auto J=Value->AsObject();FACEWorldObject Obj;
-            const bool Clear=C->GetWorldObject(int32(uint32(N(J,TEXT("id")))),Obj)
-                &&(Obj.IsCorpse()?Sight.Clear(Eye,SightPoint(Dat,Obj,Sight)):CombatSight(C,Dat,P,Obj,Sight));
+            auto J=Value->AsObject();
+            const auto* Obj=Session->GetWorldObjects().Find(int32(uint32(N(J,TEXT("id")))));
+            const bool Clear=Obj && (Obj->IsCorpse()?Sight.Clear(Eye,SightPoint(Dat,*Obj,Sight),0.f,true):CombatSight(SourceHeight,Dat,P,*Obj,Sight));
             J->SetBoolField(TEXT("line_of_sight"),Clear);
         }
     }
@@ -1479,7 +1674,9 @@ bool UACEPluginSubsystem::HasClearCombatSight(const FACEWorldObject& Target) con
     auto* PC=Cast<AACEPlayerController>(GetGameInstance()->GetFirstLocalPlayerController());
     FACEPosition P=C->GetPlayerPosition();if(PC)PC->TryGetLocallyPredictedPosition(P);
     FACEPluginSightQuery Sight(*World,PC?PC->GetPawn():nullptr);
-    return CombatSight(C,GetGameInstance()->GetSubsystem<UACEDatSubsystem>(),P,Target,Sight);
+    auto* Dat=GetGameInstance()->GetSubsystem<UACEDatSubsystem>();
+    FACEWorldObject Caster;C->GetWorldObject(C->GetPlayerGuid(),Caster);
+    return CombatSight(BodyHeight(Dat,Caster),Dat,P,Target,Sight);
 }
 bool UACEPluginSubsystem::PrepareCombatAction(FACEClientPlugin& P,const TSharedPtr<FJsonObject>& I,int32 Mode)
 {
@@ -1489,13 +1686,13 @@ bool UACEPluginSubsystem::PrepareCombatAction(FACEClientPlugin& P,const TSharedP
     // queued. Keep both weapons equipped until the terminal AttackDone arrives.
     const bool SameAttack=S(I,TEXT("action"))==TEXT("attack")&&Session->IsCombatModeConfirmed(Mode);
     const bool Cancel=!SameAttack&&(Session->IsServerAttackInProgress()||(!PhysicalAttackOwner.IsEmpty()&&!Session->GetLastAttackError()));
-    if(!Cancel&&Session->IsCombatModeConfirmed(Mode))return true;
+    if(!Cancel&&Session->IsCombatModeConfirmed(Mode?Mode:C->GetPlayerVitalsView().CombatMode))return true;
     P.CombatTransitionIntent=MakeShared<FJsonObject>(*I);P.CombatTransitionMode=Mode;
     P.CombatTransitionStarted=FPlatformTime::Seconds();P.CombatTransitionRequested=false;
     P.WaitingAttackCancel=Cancel;P.AttackCancelRevision=Session->GetCombatEventRevision();
     if(Cancel)
     {
-        Session->SendCancelAttack();PhysicalAttackOwner.Empty();PhysicalAttackTarget=0;PhysicalAttackNextSendAt=0;
+        Session->SendCancelAttack();PhysicalAttackOwner.Empty();PhysicalAttackTarget=0;
         P.Status=TEXT("Waiting for the current attack to finish");
     }
     UpdateCombatTransition(P);
@@ -1531,13 +1728,16 @@ void UACEPluginSubsystem::UpdateCombatTransition(FACEClientPlugin& P)
         P.WaitingAttackCancel=false;
     }
     if(C->IsUseBusy()||PendingSpell||InventoryInteractionPending()){ScheduleDecisionWake(Now+.05);return;}
-    if(!P.CombatTransitionRequested&&!Session->IsCombatModeConfirmed(P.CombatTransitionMode))
+    // A supply can be used in any settled stance. Do not restore a captured
+    // stance if the player changed modes while its attack cancellation waited.
+    const int32 Mode=P.CombatTransitionMode?P.CombatTransitionMode:C->GetPlayerVitalsView().CombatMode;
+    if(P.CombatTransitionMode&&!P.CombatTransitionRequested&&!Session->IsCombatModeConfirmed(Mode))
     {
         P.CombatTransitionRevision=Session->GetCombatModeRevision();P.CombatTransitionRequested=true;
         C->SendChangeCombatMode(P.CombatTransitionMode);
         P.Status=TEXT("Waiting for the server combat stance");
     }
-    if((P.CombatTransitionRequested&&Session->GetCombatModeRevision()==P.CombatTransitionRevision)||!Session->IsCombatModeConfirmed(P.CombatTransitionMode))
+    if((P.CombatTransitionRequested&&Session->GetCombatModeRevision()==P.CombatTransitionRevision)||!Session->IsCombatModeConfirmed(Mode))
     {ScheduleDecisionWake(Now+.05);return;}
     auto I=P.CombatTransitionIntent;P.CombatTransitionIntent.Reset();P.NextAction=0;P.NextDecision=0;
     Execute(P,I); // Revalidate the target, ownership and permissions after the wait.
@@ -1547,8 +1747,10 @@ void UACEPluginSubsystem::UpdateCombatTransition(FACEClientPlugin& P)
 void UACEPluginSubsystem::TrackActionWait(FACEClientPlugin& P,const FString& Action,int32 Item,int32 Value)
 {
     P.WaitAction=Action;P.WaitItem=Item;P.WaitValue=Value;
+    P.WaitMergeTarget=0;P.WaitMergeCount=0;
     P.WaitConsumedItems.Reset();
     P.WaitSerial=ActionSerial;P.ActionSentAt=FPlatformTime::Seconds();
+    if(P.Running&&(Action==TEXT("loot")||Action==TEXT("open_corpse")||Action==TEXT("equip")))ScheduleDecisionWake(P.ActionSentAt+.05);
 }
 void UACEPluginSubsystem::RefreshActionWait(FACEClientPlugin& P)
 {
@@ -1565,7 +1767,17 @@ void UACEPluginSubsystem::RefreshActionWait(FACEClientPlugin& P)
         if(Complete)for(int32 Id:P.WaitConsumedItems)if(Session->GetWorldObjects().Contains(Id)){Complete=false;break;}
     }
     else if(P.WaitAction==TEXT("loot"))
+    {
         Complete=Item&&(C->IsOwnedInventoryItem(*Item)||Item->StackSize<P.WaitValue);
+        if(P.WaitMergeTarget)
+        {
+            const auto* Target=Session?Session->GetWorldObjects().Find(P.WaitMergeTarget):nullptr;
+            // Full auto-merges delete the source GUID instead of moving it.
+            // Both sides must arrive; disappearance alone is not a receipt.
+            Complete=(!Item||Item->StackSize<P.WaitValue)&&Target
+                &&C->IsOwnedInventoryItem(*Target)&&Target->StackSize>=P.WaitMergeCount;
+        }
+    }
     else if(P.WaitAction==TEXT("equip"))
         Complete=Item&&(P.WaitValue?Item->WielderId==C->GetPlayerGuid()&&(Item->CurrentWieldedLocation&P.WaitValue)!=0:
             C->IsOwnedInventoryItem(*Item)&&!Item->CurrentWieldedLocation);
@@ -1575,11 +1787,13 @@ void UACEPluginSubsystem::RefreshActionWait(FACEClientPlugin& P)
     {
         // Resume on the relevant server update, not the worst-case timeout.
         // Lua still confirms quantities/ownership, and the host retains busy gates.
-        P.NextAction=FMath::Min(P.NextAction,Consuming?FPlatformTime::Seconds():P.ActionSentAt+.25);
+        const bool CorpseAction=P.WaitAction==TEXT("loot")||P.WaitAction==TEXT("open_corpse");
+        const bool EquipmentAction=P.WaitAction==TEXT("equip");
+        P.NextAction=FMath::Min(P.NextAction,(Consuming||CorpseAction||EquipmentAction)?FPlatformTime::Seconds():P.ActionSentAt+.25);
         P.NextDecision=0;P.WaitAction.Empty();P.WaitConsumedItems.Reset();
         // Defer policy execution until after network dispatch; never issue a
         // new destructive action from inside an inventory-removal callback.
-        if(Consuming&&P.Running)ScheduleDecisionWake(P.NextAction);
+        if((Consuming||CorpseAction||EquipmentAction)&&P.Running)ScheduleDecisionWake(P.NextAction);
     }
     else if(FPlatformTime::Seconds()>=P.NextAction)
     {
@@ -1601,20 +1815,15 @@ bool UACEPluginSubsystem::ExecuteInventory(FACEClientPlugin& P,const TSharedPtr<
             || !Owned||!LootItemAvailable(C,Item)||Item.ItemType!=ACEItemType::PromissoryNote||Item.Value<=0
             || !Session->CanVendorBuyItem(Item)||Amount<1||Amount>FMath::Max(1,Item.StackSize)||FMath::FloorToDouble(Amount)!=Amount)
         {ReportActivityFailure(P,I,TEXT("Trade note or vendor changed; restocking stopped"));return true;}
+        if(ACEVendorPricing::VendorBuyPayout(Item,int32(Amount),C->GetVendorBuyRate())>ACEItemTools::VendorSpace(C).PayoutRoom(Action==TEXT("split_note")))
+        {ReportActivityFailure(P,I,TEXT("Free more pack slots for the trade note proceeds"));return true;}
         if(Action==TEXT("sell_note"))
         {
             if(Amount!=FMath::Max(1,Item.StackSize)){ReportActivityFailure(P,I,TEXT("Trade note split is not confirmed; nothing sold"));return true;}
             C->SendSellItems(Vendor,{{int32(Amount),Id}});return true;
         }
         if(Amount>=FMath::Max(1,Item.StackSize)){ReportActivityFailure(P,I,TEXT("Trade note stack changed; nothing split"));return true;}
-        int32 Destination=0;
-        auto TryPack=[&](int32 PackId)
-        {
-            FACEWorldObject Pack;if(Destination||!C->GetWorldObject(PackId,Pack))return;
-            const int32 Capacity=Pack.ItemsCapacity>0?Pack.ItemsCapacity:(PackId==C->GetPlayerGuid()?102:0);
-            if(Capacity>C->GetPackItems(PackId).Num())Destination=PackId;
-        };
-        TryPack(Item.ContainerId);TryPack(C->GetPlayerGuid());for(const auto& Pack:C->GetPlayerPacks())TryPack(Pack.Guid);
+        const int32 Destination=C->PlanInventoryPickup(Id,0,int32(Amount),false).Container;
         if(!Destination){ReportActivityFailure(P,I,TEXT("Free an inventory slot to split trade notes for restocking"));return true;}
         C->SendStackableSplitToContainer(Id,Destination,0,int32(Amount));return true;
     }
@@ -1626,6 +1835,7 @@ bool UACEPluginSubsystem::ExecuteInventory(FACEClientPlugin& P,const TSharedPtr<
         for(const auto& Stock:C->GetVendorMerchandise())if(Stock.Guid==Id)
         {
             if(Amount>ACEInventoryRules::VendorPurchaseLimit(Stock)){ReportActivityFailure(P,I,TEXT("Requested vendor stock is no longer available"));return true;}
+            if(P.Id==TEXT("ucm")&&Amount>ACEItemTools::PurchaseRoom(C,Stock)){ReportActivityFailure(P,I,TEXT("Free a pack slot for the purchase"));return true;}
             C->SendBuyItems(Vendor,{{int32(Amount),Id}});return true;
         }
         ReportActivityFailure(P,I,TEXT("Purchase item is not in the open vendor's stock"));return true;
@@ -1651,10 +1861,15 @@ bool UACEPluginSubsystem::ExecuteInventory(FACEClientPlugin& P,const TSharedPtr<
         if(Found)
         {
             // Resistance appraisal is optional; combat has a neutral fallback.
-            // Inventory/corpse appraisal still gates rules and destructive uses.
+            // Other inventory appraisal still gates rules and destructive uses.
             const bool CombatAssessment=P.IsPolicy()&&S(I,TEXT("activity"))==TEXT("combat")
                 &&Item.IsAttackable()&&!Item.bIsPlayer&&!Item.PetOwnerId;
-            if(CombatAssessment)P.NextAction=Now;
+            // Opt-in policies own their pending limit/retries and must wait for
+            // identified data before matching dependent rules. Validate the
+            // current container at dispatch, not the policy's earlier snapshot.
+            const bool PipelinedItem=B(I,TEXT("pipeline"))&&P.IsPolicy()
+                &&C->GetOpenExternalContainerGuid()&&Item.ContainerId==C->GetOpenExternalContainerGuid();
+            if(CombatAssessment||PipelinedItem)P.NextAction=Now;
             else TrackActionWait(P,Action,Id);
             // Share the request ledger with the background inventory scanner so
             // it cannot immediately duplicate a policy-requested appraisal.
@@ -1727,9 +1942,42 @@ bool UACEPluginSubsystem::ExecuteInventory(FACEClientPlugin& P,const TSharedPtr<
     }
     if(Action==TEXT("store_item"))
     {
-        const double TargetId=N(I,TEXT("target"));FACEWorldObject Bag;
-        if(Owned&&TargetId>0&&TargetId<=MAX_uint32&&FMath::FloorToDouble(TargetId)==TargetId&&C->GetWorldObject(int32(uint32(TargetId)),Bag)&&C->IsOwnedInventoryItem(Bag)&&Bag.ItemsCapacity>C->GetPackItems(Bag.Guid).Num()&&!(Item.ItemType&ACEItemType::Container)&&!(Item.ObjectDescriptionFlags&ACEObjectDescFlag::RequiresPackSlot))
-        {C->SendPutItemInContainer(Id,Bag.Guid,0);P.NextAction=Now+1;}else ReportActivityFailure(P,I,TEXT("AutoCram destination is unavailable or full"));return true;
+        const auto Session = C->GetSession();
+        const double Target = N(I,TEXT("target"));
+        const bool ExplicitPlacement = I->HasField(TEXT("placement"));
+        const double Placement = N(I,TEXT("placement"),-1);
+        if (!I->HasTypedField<EJson::Number>(TEXT("item")) || !I->HasTypedField<EJson::Number>(TEXT("target"))
+            || Target <= 0 || Target > MAX_uint32 || FMath::FloorToDouble(Target) != Target
+            || (ExplicitPlacement && (!I->HasTypedField<EJson::Number>(TEXT("placement")) || Placement < 0
+                || Placement > MAX_int32 || FMath::FloorToDouble(Placement) != Placement)))
+        {
+            ReportActivityFailure(P,I,TEXT("Pack moves require item and target IDs and an optional nonnegative integer placement"));
+            return true;
+        }
+        const int32 Destination = int32(uint32(Target));
+        FACEWorldObject Bag;
+        if (!Session || !Found || !Item.ContainerId || Id == C->GetPlayerGuid() || Id == C->GetOpenExternalContainerGuid()
+            || Item.bIsPlayer || (Item.ItemType & ACEItemType::Creature) || Item.ContainersCapacity != 0
+            || !AccessibleForPackMove(*Session, Id) || !AccessibleForPackMove(*Session, Destination, Id)
+            || !C->GetWorldObject(Destination,Bag) || (Destination != C->GetPlayerGuid() && !Bag.IsOpenable())
+            || !ACEInventoryRules::CheckHookStatus(Item,Bag))
+        {
+            ReportActivityFailure(P,I,TEXT("Item or destination is unavailable for a pack move"));
+            return true;
+        }
+        const int32 Amount = FMath::Max(1,Item.StackSize);
+        const int32 Merge = ExplicitPlacement ? 0 : Session->FindContainerMergeTarget(Id,Destination,Amount);
+        if (Merge && AccessibleForPackMove(*Session,Merge))
+            C->SendStackableMerge(Id,Merge,Amount);
+        else if (Session->HasRoomForInventoryMove(Item,Bag,Amount))
+            C->SendPutItemInContainer(Id,Destination,ExplicitPlacement ? int32(Placement) : 0,false);
+        else
+        {
+            ReportActivityFailure(P,I,TEXT("Destination has no available slot for this item"));
+            return true;
+        }
+        P.NextAction=Now+1;
+        return true;
     }
     if(Action==TEXT("give"))
     {
@@ -1761,7 +2009,8 @@ bool UACEPluginSubsystem::ExecuteInventory(FACEClientPlugin& P,const TSharedPtr<
                 PendingManaRefresh=true;
             }
             PendingResourceRefresh.Add(Id);PendingResourceRefresh.Add(Target.Guid);
-            if(!PrepareCombatAction(P,I,1))return true;TrackActionWait(P,TEXT("use"));C->SendUseWithTarget(Id,Target.Guid);P.NextAction=Now+3;
+            if(!PrepareCombatAction(P,I,ItemUseCombatMode(Item)))return true;
+            TrackActionWait(P,TEXT("use"));C->SendUseWithTarget(Id,Target.Guid);P.NextAction=Now+3;
         }
         else ReportActivityFailure(P,I,TEXT("Item or target is unavailable for use"));
         return true;
@@ -1801,7 +2050,7 @@ bool UACEPluginSubsystem::ExecuteInventory(FACEClientPlugin& P,const TSharedPtr<
             const auto* Appraisal=Appraisals.Find(Id);
             const bool SummoningDevice=ACEPetDevice::IsSummoningDevice(Appraisal);
             if(SummoningDevice)PendingResourceRefresh.Add(Id);
-            if(!SummoningDevice&&!PrepareCombatAction(P,I,1))return true;
+            if(!SummoningDevice&&!PrepareCombatAction(P,I,ItemUseCombatMode(Item)))return true;
             TrackActionWait(P,TEXT("use"));
             if(ACEItemUseable::IsTargeted(Item.ItemUseable))C->SendUseWithTarget(Id,C->GetPlayerGuid());else C->SendUseItem(Id);
             P.NextAction=Now+3;
@@ -1851,8 +2100,8 @@ bool UACEPluginSubsystem::ExecuteInventory(FACEClientPlugin& P,const TSharedPtr<
         if(Found && Item.ContainerId && Item.ContainerId==C->GetOpenExternalContainerGuid() && C->GetWorldObject(Item.ContainerId,Container) && Container.IsCorpse())
         {
             const int32 Amount=int32(FMath::Clamp(N(I,TEXT("amount"),FMath::Max(1,Item.StackSize)),1.,double(FMath::Max(1,Item.StackSize))));
-            const int32 Destination=C->FindPickupContainer(Id,0,Amount);
-            if(!Destination)
+            const auto Pickup=C->PlanInventoryPickup(Id,0,Amount);
+            if(!Pickup.Container)
             {
                 ReportActivityFailure(P,I,TEXT("No pack has space for this loot; waiting for inventory space"));
                 if(P.ActivityFailure)P.ActivityFailure->SetBoolField(TEXT("inventory_full"),true);
@@ -1860,18 +2109,15 @@ bool UACEPluginSubsystem::ExecuteInventory(FACEClientPlugin& P,const TSharedPtr<
                 return true;
             }
             TrackActionWait(P,Action,Id,Item.StackSize);
-            if(Amount<Item.StackSize)
+            if(Pickup.MergeTarget)
             {
-                // A partial pickup into a full pack must merge directly. Split
-                // creates a new stack and requires a free slot on the server.
-                int32 MergeTo=0;const auto Offered=C->GetTradeSelfItems();
-                for(const auto& Target:C->GetPackItems(Destination))
-                    if(C->IsOwnedInventoryItem(Target)&&!Offered.Contains(Target.Guid)
-                        &&ACEInventoryRules::MergeAmount(Item,Target)>=Amount){MergeTo=Target.Guid;break;}
-                if(MergeTo)C->SendStackableMerge(Id,MergeTo,Amount);
-                else C->SendStackableSplitToContainer(Id,Destination,0,Amount);
+                FACEWorldObject Target;
+                if(C->GetWorldObject(Pickup.MergeTarget,Target))
+                {P.WaitMergeTarget=Pickup.MergeTarget;P.WaitMergeCount=FMath::Max(1,Target.StackSize)+Amount;}
+                C->SendStackableMerge(Id,Pickup.MergeTarget,Amount);
             }
-            else C->SendPutItemInContainer(Id,Destination,0);
+            else if(Amount<Item.StackSize)C->SendStackableSplitToContainer(Id,Pickup.Container,0,Amount);
+            else C->SendPutItemInContainer(Id,Pickup.Container,0,false);
         }
         P.NextAction=Now+1;return true;
     }
@@ -1881,7 +2127,7 @@ bool UACEPluginSubsystem::ExecuteInventory(FACEClientPlugin& P,const TSharedPtr<
         if(RawTarget<=0||RawTarget>MAX_uint32||FMath::FloorToDouble(RawTarget)!=RawTarget)return true;
         const int32 To=int32(uint32(RawTarget));
         if(Owned&&C->GetWorldObject(To,Target)&&LootItemAvailable(C,Item)&&LootItemAvailable(C,Target))
-            if(int32 Amount=ACEInventoryRules::MergeAmount(Item,Target))C->SendStackableMerge(Id,To,Amount);
+            if(int32 Amount=C->GetSession()->AvailableMergeAmount(Item,Target))C->SendStackableMerge(Id,To,Amount);
         return true;
     }
     if(Action==TEXT("jump"))
@@ -2103,6 +2349,7 @@ void UACEPluginSubsystem::ObserveMetaChat(const FString& Text,const FString& Sen
         }
     ObserveOffensiveSpellChat(Text,Sender,Type);
     if(Sender.IsEmpty()&&Type==0&&Text.TrimStartAndEnd()==TEXT("Your missile attack hit the environment."))RecordCombatOutcome(false);
+    if(Sender.IsEmpty()&&Type==ACEChatMessageType::ChatError&&Text==TEXT("Out of Range!"))RecordCombatOutcome(false,true);
     // VT starts its backward input when the local spell words arrive, not when
     // requesting the spell (which can still be turning or entering magic mode).
     if(PendingSpell&&Type==ACEChatMessageType::Spellcasting)
@@ -2207,7 +2454,12 @@ void UACEPluginSubsystem::ExtendInventorySnapshot(const TSharedPtr<FJsonObject>&
     // to reconstruct every item's property/spell tables on the game thread.
     uint32 Eligibility=GetTypeHash(V.Level);
     for(int32 Id=1;Id<=6;++Id){Eligibility=HashCombine(Eligibility,GetTypeHash(V.GetAttributeBase(Id)));Eligibility=HashCombine(Eligibility,GetTypeHash(V.GetAttributeCurrent(Id)));}
-    for(const auto& Skill:V.Skills){Eligibility=HashCombine(Eligibility,GetTypeHash(Skill.Base));Eligibility=HashCombine(Eligibility,GetTypeHash(Skill.Current));Eligibility=HashCombine(Eligibility,GetTypeHash(Skill.AdvancementClass));}
+    for(const auto& Skill:V.Skills)
+    {
+        Eligibility=HashCombine(Eligibility,GetTypeHash(Skill.GetDisplayBase()));
+        Eligibility=HashCombine(Eligibility,GetTypeHash(Skill.Current));
+        Eligibility=HashCombine(Eligibility,GetTypeHash(Skill.AdvancementClass));
+    }
     Eligibility=HashCombine(Eligibility,GetTypeHash(V.MaxHealth));Eligibility=HashCombine(Eligibility,GetTypeHash(V.MaxStamina));Eligibility=HashCombine(Eligibility,GetTypeHash(V.MaxMana));
     Eligibility=HashCombine(Eligibility,GetTypeHash(V.HeritageGroup));
     Eligibility=HashCombine(Eligibility,GetTypeHash(V.EffectiveAllegianceRank));
@@ -2224,7 +2476,7 @@ void UACEPluginSubsystem::ExtendInventorySnapshot(const TSharedPtr<FJsonObject>&
     if(InventoryRevision!=Session->GetInventoryDataRevision() || InventoryEligibility!=Eligibility
         || (InventoryAppraisalRevision!=DataRevision && DirtyInventoryAppraisals.IsEmpty()))
     {
-        CachedInventory.Empty();CachedInventoryIndices.Empty();
+        CachedInventory.Empty();CachedInventoryArray.Reset();CachedInventoryIndices.Empty();
         for(const auto& Pair:Session->GetWorldObjects())
             if(IsOwnedPluginItem(Pair.Value) && CachedInventory.Num()<1024)
             {CachedInventoryIndices.Add(Pair.Key,CachedInventory.Num());CachedInventory.Add(ItemJson(Pair.Value));}
@@ -2233,9 +2485,14 @@ void UACEPluginSubsystem::ExtendInventorySnapshot(const TSharedPtr<FJsonObject>&
     else if(InventoryAppraisalRevision!=DataRevision)
         for(int32 Id:DirtyInventoryAppraisals)
             if(const auto* Index=CachedInventoryIndices.Find(Id))
-                if(const auto* Item=Session->GetWorldObjects().Find(Id))CachedInventory[*Index]=ItemJson(*Item);
+                if(const auto* Item=Session->GetWorldObjects().Find(Id))
+                {
+                    CachedInventory[*Index]=ItemJson(*Item);
+                    CachedInventoryArray.Reset();
+                }
     InventoryAppraisalRevision=DataRevision;DirtyInventoryAppraisals.Reset();
-    Out->SetArrayField(TEXT("inventory"),CachedInventory);
+    if(!CachedInventoryArray)CachedInventoryArray=MakeShared<FJsonValueArray>(CachedInventory);
+    Out->SetField(TEXT("inventory"),CachedInventoryArray);
     Out->SetNumberField(TEXT("inventory_revision"),double(InventoryRevision));
     Out->SetNumberField(TEXT("appraisal_revision"),double(InventoryAppraisalRevision));
 }

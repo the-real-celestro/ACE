@@ -940,7 +940,7 @@ struct ACECLIENT_API FACESkillInfo
 	/** 0 Inactive, 1 Untrained, 2 Trained, 3 Specialized (ACE SkillAdvancementClass). */
 	UPROPERTY(BlueprintReadOnly, Category = "ACE") int32 AdvancementClass = 0;
 	UPROPERTY(BlueprintReadOnly, Category = "ACE") int32 Current = 0;
-	/** Retail raw value, also used for base-skill equipment requirements. */
+	/** Retail raw skill value before post-enchantment augmentation bonuses. */
 	UPROPERTY(BlueprintReadOnly, Category = "ACE") int32 Base = 0;
 	/** Permanent gains applied after enchantment/vitae math, not included in Base. */
 	UPROPERTY(BlueprintReadOnly, Category = "ACE") int32 UnscaledAugmentationBonus = 0;
@@ -1373,6 +1373,8 @@ struct ACECLIENT_API FACEWorldObject
 	int32 PlacementPosition = INDEX_NONE;
 	/** Retail PublicWeenieDesc priority, used to select the outermost worn layer. */
 	UPROPERTY(BlueprintReadOnly, Category = "ACE") int32 ClothingPriority = 0;
+	/** Distinguish an explicit empty coverage mask from an omitted property. */
+	bool bHasClothingPriority = false;
 
 	/** ACE EquipMask from PublicWeenieDesc.CurrentlyWieldedLocation. */
 	UPROPERTY(BlueprintReadOnly, Category = "ACE")

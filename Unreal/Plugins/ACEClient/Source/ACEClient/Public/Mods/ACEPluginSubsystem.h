@@ -14,6 +14,7 @@
 #include "ACEPluginSubsystem.generated.h"
 
 class FACEPluginVM;
+namespace ACEPluginCatalog {class FLegacyRestore;}
 namespace ACEWaypoint { struct FRoutePoint; }
 namespace ACEUCMPanelPrivate { class FACEUCMImportUITest; class FACEUCMSimpleGoalsUITest; }
 class SWidget;
@@ -21,7 +22,12 @@ struct FACEWikiState;
 class AACEPlayerController;
 class UGameViewportClient;
 class UTextureRenderTarget2D;
-struct FACEWaypointLandmark { FVector2D Coordinates; FString Name, Type; };
+struct FACEWaypointLandmark
+{
+    FVector2D Coordinates;
+    FString Name, Type;
+    TOptional<FVector2D> TravelExit;
+};
 struct FACEPluginRouteSegment { FVector Start,End; FLinearColor Color; float Thickness; };
 struct FACEPluginMarker { int32 Id=0; FString Shape; FLinearColor Color; bool World=true, Map=true; };
 namespace ACEPluginChatLimits
@@ -55,6 +61,7 @@ struct FACEClientPlugin
 {
     TSharedPtr<FJsonObject> ProfileLinks, ProfileBaseline;
     FString Id, Name, Version, Description, Directory, Status = TEXT("Stopped"), ProfileName = TEXT("Default");
+    bool bBundledUCM = false;
     TArray<FString> Permissions;
     // Omitted fields preserve the original API; an explicit list is opt-in.
     TSet<FString> SnapshotFields;
@@ -84,6 +91,11 @@ struct FACEClientPlugin
     bool Companion = false, CompanionStopped = false, StateDirty = false;
     int32 Api = 1;
     bool IsPolicy() const { return Id==TEXT("ucm") || (Api>=2 && !Companion && !LocalService); }
+    bool UsesCompactControls() const
+    {
+        FString Panel;
+        return Manifest && Manifest->TryGetStringField(TEXT("native_panel"),Panel) && Panel==TEXT("combat_controls");
+    }
     bool HasPresentation() const { return Companion || Api>=2; }
     double NextService = 0;
     TArray<TSharedPtr<FJsonValue>> LogEntries;
@@ -113,12 +125,17 @@ struct FACEClientPlugin
     FString WaitAction;
     FString TargetingStatus;
     int32 WaitItem = 0, WaitValue = 0;
+    int32 WaitMergeTarget = 0, WaitMergeCount = 0;
     TArray<int32> WaitConsumedItems;
     uint32 WaitSerial = 0;
     double ActionSentAt = 0;
     int32 Player = 0;
     FString Server,MetaState,MetaStatus;
     FString LoggedActivity, LoggedRouteStatus;
+    TArray<FString> ClientChannels;
+    FString ClientChannelEpoch, ClientChannelError;
+    double ClientMessageWindow=0;
+    int32 ClientMessageCount=0;
 };
 
 /** Versioned, opt-in script plugins. No native injection or server protocol extensions. */
@@ -127,8 +144,15 @@ class ACECLIENT_API UACEPluginSubsystem : public UGameInstanceSubsystem
 {
     GENERATED_BODY()
     friend class FACEFoundryTest;
+    friend class FACEPluginClientMessagingTest;
     friend class FACEPluginHostTest;
     friend class FACEPluginBarPresentationTest;
+    friend class FACEPluginCatalogTest;
+    TSharedPtr<ACEPluginCatalog::FLegacyRestore> LegacyRestore;
+#if WITH_DEV_AUTOMATION_TESTS
+    bool bCatalogOnlyTest=false;
+#endif
+    friend class FACEPluginWindowTest;
     friend class FACEPluginLimitTest;
     friend class FACEUIWorkloadTest;
     friend class FACEUCMIdleWorkloadTest;
@@ -177,6 +201,7 @@ public:
     virtual void Initialize(FSubsystemCollectionBase& Collection) override;
     virtual void Deinitialize() override;
     void Discover();
+    TSharedPtr<FACEClientPlugin> ParsePluginManifest(const TSharedPtr<FJsonObject>& Manifest, FString& Error) const;
     TSharedPtr<class FACEPluginStyle> RetailPluginStyle;
     TMap<FString,TSharedPtr<class FACEPluginStyle>> WindowPluginStyles;
     static bool IsLedger(const FString& Id) { return Id==TEXT("supplyledger")||Id==TEXT("huntledger"); }
@@ -254,6 +279,8 @@ public:
     FString ProfileJson(const FString& Id) const;
     FString UserDirectory() const;
     TSharedRef<SWidget> MakePanel(const FString& PluginId = FString());
+    bool OpenPluginWindow(const FString& Id);
+    void CloseDesktopPluginManager(bool Remember = true);
     void TogglePluginWindow(const FString& Id);
     /** Native, read-only ACPedia reference panel. Independent of Examine selection. */
     TSharedPtr<FACEWikiState> WikiState;
@@ -312,7 +339,7 @@ public:
     FString PluginManagerSelection;
     bool IsManagerOpen() const { return DesktopPanel.IsValid(); }
     TSharedRef<SWidget> MakeUCMPanel(const FString& InitialPage=FString(), bool bShowTitle=true);
-    TSharedRef<SWidget> MakeUCMMicroPanel();
+    TSharedRef<SWidget> MakeUCMMicroPanel(const FString& Owner=TEXT("ucmmicro"));
     TSharedRef<SWidget> MakeThirdEyePanel(bool Settings=false);
     TSharedRef<SWidget> MakeItemToolsPanel(bool bShowTitle=true);
     bool RunItemToolsCommand(const FString& Arguments);
@@ -345,6 +372,8 @@ public:
     void ClearUCMLog();
     FString UCMLogSaveError;
     TSharedRef<SWidget> MakeWaypointPanel(bool bMap=false, bool bArrowOnly=false, bool bShowTitle=true);
+    TSharedRef<SWidget> MakeWaypointArrowPreview();
+    TSharedRef<SWidget> MakeWaypointRoutePanel();
     TSharedRef<SWidget> MakeWaypointMapIcon();
     TSharedRef<SWidget> MakeWaypointDungeonOverlay();
     bool IsWaypointMapUnlocked() const;
@@ -352,11 +381,14 @@ public:
     bool IsWaypointUnlocked() const;
     FACEPosition WaypointPlayerPosition() const;
     TArray<ACEWaypoint::FRoutePoint> GetWaypointMapRoute(bool Dungeon) const;
-    bool SetWaypoint(const FString& Coordinates);
-    void SetWaypoint(FVector2D Coordinates, uint32 DungeonLandblock=0);
+    bool SetWaypoint(const FString& Coordinates,bool FromPlugin=false);
+    void SetWaypoint(FVector2D Coordinates, uint32 DungeonLandblock=0,bool FromPlugin=false);
     bool GetWaypoint(FVector2D& Coordinates, uint32& DungeonLandblock) const;
     bool WaypointOption(const FString& Key, bool Default=true) const;
-    void SetWaypointOption(const FString& Key,bool Value);
+    bool SetWaypointOption(const FString& Key,bool Value);
+    bool ShouldShowWaypointArrow() const { return bShowWaypointArrow && (IsWaypointEnabled() || PluginWaypoint.IsSet()); }
+    float WaypointArrowScale() const;
+    void SetWaypointArrowScale(float Scale, bool Persist=true);
     float WaypointMapOpacity() const;
     void SetWaypointMapOpacity(float Value);
     double WaypointMapZoom(bool Overlay, bool Dungeon) const;
@@ -365,7 +397,13 @@ public:
     bool ImportWaypointLocations(const FString& Path);
     const TArray<FACEWaypointLandmark>& GetWaypointLocations();
     uint64 WaypointLocationsRevision=0;
+    TArray<FACEWaypointLandmark> WaypointItinerary;
+    uint64 WaypointItineraryRevision=0;
+    /** Replace directions and show/raise their independent window when nonempty. */
+    void SetWaypointItinerary(TArray<FACEWaypointLandmark> Steps);
+    bool bWaypointAtlasHasRoutingData=false;
     void RecordRouteAction(const FString& Type, float Charge = .5f);
+    bool UpdateUCMRoutePointPosition(int32 Index, const TSharedPtr<FJsonObject>& Expected, const FACEPosition& Position);
     void RefreshAutomationData();
     /** Estimated remaining duration of our confirmed harmful cast on this target. */
     bool GetTargetEffectTimer(int32 Target,int32 Spell,double& Remaining,double& Duration) const;
@@ -414,16 +452,18 @@ public:
     FString BuffQueueSummary() const;
     void ReplyBuffRequest(int32 Player, const FString& Name, const FString& Message, bool RateLimit = false);
     void NotifyBuffQueuePositions();
-    bool RequestForceBuff();
-    void CancelForceBuff();
+    bool RequestForceBuff(const FString& Owner=TEXT("ucm"));
+    void CancelForceBuff(const FString& Owner=TEXT("ucm"));
     bool IsForceBuffRequested() const { return ForceBuffRequest!=0; }
-    bool SetUCMFollowSelected(bool Enabled);
-    bool IsUCMFollowEnabled() const;
-    FString UCMCurrentStatus() const;
+    bool SetUCMFollowSelected(bool Enabled,const FString& Owner=TEXT("ucm"));
+    bool IsUCMFollowEnabled(const FString& Owner=TEXT("ucm")) const;
+    FString UCMCurrentStatus(const FString& Owner=TEXT("ucm")) const;
+    TSharedPtr<FACEClientPlugin> CompactPolicy(const FString& Owner) const;
+    TSharedPtr<FACEClientPlugin> ProfileOwner(const FString& Id) const;
 
     void RecordWaypoint(const FString& Id, const TSharedPtr<FJsonObject>& Details = nullptr);
     void AddBuff(const FString& Id, int32 SpellId);
-    TSharedPtr<FJsonObject> Snapshot();
+    TSharedPtr<FJsonObject> Snapshot(bool bEquipmentManaOnly = false);
     /** Called before the normal prediction/network pipeline; never teleports the pawn. */
     void ApplyMovement(AACEPlayerController* Controller, float& Forward, float& Right, float& Turn,
         bool Manual, bool Blocked, bool VR, const FVector& Facing, float MaxFrameTravel = 0.f);
@@ -458,6 +498,17 @@ private:
     void QueuePluginEvent(FACEClientPlugin& Plugin, const TSharedPtr<FJsonObject>& Event);
     TSharedPtr<FJsonObject> PublicSnapshot(FACEClientPlugin& Plugin);
     bool ApplyPublicOutput(FACEClientPlugin& Plugin, const TSharedPtr<FJsonObject>& Output, FString& Error);
+    bool ApplyClientMessaging(FACEClientPlugin& Plugin,const TSharedPtr<FJsonObject>& Output,FString& Error);
+    bool TickClientMessaging(float Delta);
+    void ResetClientMessaging(FACEClientPlugin& Plugin);
+    TSharedPtr<FJsonObject> ClientMessagingSnapshot(const FACEClientPlugin& Plugin) const;
+    TSharedPtr<class FACEPluginClientBus> ClientBus;
+    TWeakPtr<class FACESession> ClientBusSession;
+    int32 ClientBusPlayer=0;
+    FString ClientBusScope;
+    double ClientBusSendWindow=0;
+    int32 ClientBusSendCount=0;
+    FTSTicker::FDelegateHandle ClientBusTicker;
     bool StartCompanion(FACEClientPlugin& Plugin);
     void TickCompanions();
     int32 NextCompanionIndex = 0;
@@ -489,6 +540,10 @@ private:
     FString ContentRoot(const FACEClientPlugin& Plugin) const;
     bool ChooseContentFolder(FACEClientPlugin& Plugin,FString& Error);
     bool ContentService(FACEClientPlugin& Plugin,const TSharedPtr<FJsonObject>& Request,const TSharedPtr<FJsonObject>& Reply,FString& Error);
+    bool ChoosePluginSound(FACEClientPlugin& Plugin,const FString& ControlId,FString& Error);
+    bool ImportPluginSound(FACEClientPlugin& Plugin,const FString& SourcePath,const TSharedPtr<FJsonObject>& Reply,FString& Error);
+    bool SoundService(FACEClientPlugin& Plugin,const TSharedPtr<FJsonObject>& Request,const TSharedPtr<FJsonObject>& Reply,FString& Error);
+    bool PluginSoundPickerOpen=false;
     void UpdatePluginTerrain();
     void ClearPluginTerrain();
     double NextTerrainBuild=0, NextPlateAppraisal=0;
@@ -527,6 +582,8 @@ private:
     void TickLocalServices();
     void UpdateRouteVisibility(const FACEPosition& Position, const TArray<TSharedPtr<FJsonValue>>& Route,
         const class FACEPluginSightQuery& Sight, const TSharedPtr<FJsonObject>& Snapshot);
+    TOptional<FACEPosition> FindRouteShortcut(const FACEPosition& Position, const FACEPosition& Anchor,
+        const FACEPosition& Destination, const FACEPluginSightQuery& Sight) const;
     void RecordRouteMovement(const FACEPosition& Position, uint32 TeleportSequence);
     bool bTrackRouteMovement=false, bRouteMovementOverflow=false;
     TArray<FACEPosition> RouteMovementSamples;
@@ -612,6 +669,11 @@ private:
     FString StorageRoot;
     TArray<FACEWaypointLandmark> WaypointLocations;
     bool bWaypointLocationsLoaded=false;
+    TOptional<FVector2D> PluginWaypoint;
+    uint32 PluginWaypointDungeon=0;
+    TSharedPtr<FACEClientPlugin> EditorProfileWorkspace;
+    bool bShowWaypointArrow=false;
+    void LoadWaypointArrowPreference();
     TMap<int32, FACEAppraisalInfo> Appraisals;
     struct FEquipmentAssessment
     {
@@ -634,6 +696,7 @@ private:
     TMap<int32, FLootedCorpse> OpenedCorpses;
     TMap<int32, double> AppraisalRequests;
     TArray<TSharedPtr<FJsonValue>> CachedInventory;
+    TSharedPtr<FJsonValue> CachedInventoryArray;
     TMap<int32,int32> CachedInventoryIndices;
     TSet<int32> InventoryWieldInt64Keys;
     TSet<int32> DirtyInventoryAppraisals;
@@ -649,6 +712,7 @@ private:
     void ForgetTargetEffects(int32 Target);
     FDelegateHandle TellHandle, MetaChatHandle, CombatFeedbackHandle;
     FDelegateHandle TargetHealthHandle, TargetMotionHandle, TargetDeletedHandle, TargetCreatedHandle, CombatVitalsHandle, FollowPositionHandle;
+    FDelegateHandle AttackDoneHandle, InventoryStateHandle;
     int32 CombatTarget=0;
     TSet<int32> DefeatedTargets;
     TSharedPtr<FJsonObject> LastCombatDeath;
@@ -659,12 +723,14 @@ private:
     void ObserveTargetDeleted(int32 Guid);
     void ObserveTargetCreated(const FACEWorldObject& Object);
     void ObserveCombatVitals(const FACEPlayerVitals& Vitals);
+    void ObserveAttackDone(uint32 Error);
+    void ObserveInventoryStateChanged();
     void ReleaseCombatTarget(int32 Guid);
     void WakeCombatDecision();
     void UnbindCombatEvents();
     void ObserveCombatFeedback(const FString& Name,int32 Damage,bool Incoming,bool Critical);
-    void RecordCombatOutcome(bool Hit);
-    void AddCombatOutcome(int32 Target,bool Hit,bool Unhittable=false,int32 Spell=0,int32 Damage=0);
+    void RecordCombatOutcome(bool Hit,bool MissileOutOfRange=false);
+    void AddCombatOutcome(int32 Target,bool Hit,bool Unhittable=false,int32 Spell=0,int32 Damage=0,double RejectedDistance=-1.);
     void ObserveOffensiveSpellChat(const FString& Text,const FString& Sender,int32 Type);
     void ExpireOffensiveCasts(double Now);
     struct FOffensiveCast
@@ -676,7 +742,6 @@ private:
     TArray<FOffensiveCast> OffensiveCasts;
     int32 PhysicalAttackTarget=0;
     double PhysicalAttackUntil=0;
-    double PhysicalAttackNextSendAt=0;
     int32 PhysicalAttackMode=0,PhysicalAttackHeight=0;
     float PhysicalAttackPower=0;
     FString PhysicalAttackOwner;
@@ -712,6 +777,9 @@ private:
     UPROPERTY(Transient) TObjectPtr<AActor> RouteActor;
     TArray<FACEPluginRouteSegment> RouteSegments;
     int32 RoutePoint=1;
+    uint32 RoutePositionRevision=0;
+    bool bMovingAlongRoute=false;
+    TOptional<FACEPosition> RouteShortcutAnchor;
     uint32 MovementBlockedSerial=0;
     bool bRouteJoinRequested=true;
     int32 RouteVisibilityOffset=0;
@@ -722,9 +790,10 @@ private:
     double NextRouteCheck=0;
 
     TArray<int32> CachedSpellIds, CachedSchoolSkills;
-    TArray<TSharedPtr<FJsonValue>> CachedSpells;
+    TSharedPtr<FJsonValue> CachedSpellArray;
     TArray<TSharedPtr<FJsonValue>> CachedKnownSpellValues;
     uint64 CachedSpellRevision = MAX_uint64;
+    uint32 CachedSpellFocusMask = MAX_uint32;
     TSharedPtr<class FACEPluginVM> IdleManaVM;
     FString IdleManaOwner;
     TWeakPtr<class FACESession> IdleManaSession;

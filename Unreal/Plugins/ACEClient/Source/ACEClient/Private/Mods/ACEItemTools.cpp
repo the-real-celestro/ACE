@@ -1,4 +1,5 @@
 #include "ACEItemTools.h"
+#include "ACEPluginCatalog.h"
 #include "Mods/ACEPluginSubsystem.h"
 #include "ACEVTProfile.h"
 #include "ACEPlayerController.h"
@@ -48,10 +49,21 @@ void UACEPluginSubsystem::UpdateItemToolsCharacter()
 
 bool UACEPluginSubsystem::StartItemTools(const FString& Mode)
 {
-    if(!TArray<FString>{TEXT("give"),TEXT("shop"),TEXT("profile"),TEXT("chest"),TEXT("restock"),TEXT("merge")}.Contains(Mode))return false;
+    if(!TArray<FString>{TEXT("give"),TEXT("shop"),TEXT("profile"),TEXT("chest"),TEXT("restock"),TEXT("merge"),TEXT("convert_peas")}.Contains(Mode))return false;
     auto P=Find(TEXT("itemtools"));if(!P)return false;
     UpdateItemToolsCharacter();
     auto* C=GetGameInstance()->GetSubsystem<UACEClientSubsystem>();
+    if(Mode==TEXT("convert_peas"))
+    {
+        const auto Version=ACEPluginCatalog::CompareVersions(P->Version,TEXT("1.2.0"));
+        if(!Version.IsSet()||Version.GetValue()<0)
+        {
+            Notice=TEXT("Update Item Tools to 1.2.0 or newer in Plugin Manager to convert peas to MMDs.");
+            P->Status=Notice;
+            return false;
+        }
+        if(!HasMMDVendor(C)){Notice=TEXT("Open a pyreal vendor that stocks MMD trade notes.");return false;}
+    }
     P->Profile->SetStringField(TEXT("mode"),Mode);
     P->Profile->SetNumberField(TEXT("vendor_id"),uint32(C->GetOpenVendorGuid()));
     // Reuse profile validation before allowing any automation to start.
@@ -60,7 +72,9 @@ bool UACEPluginSubsystem::StartItemTools(const FString& Mode)
     if(Mode==TEXT("chest")&&String(P->Profile,TEXT("key_name")).IsEmpty()&&(!P->Profile->TryGetArrayField(TEXT("chest_rules"),ChestRules)||ChestRules->IsEmpty()))
     {Notice=TEXT("Choose a key or a chest collection profile before starting.");return false;}
     ItemToolsProgress=MakeShared<FJsonObject>();
-    return Start(P->Id);
+    if(!Start(P->Id))return false;
+    if(Mode==TEXT("merge"))ScheduleDecisionWake(FPlatformTime::Seconds());
+    return true;
 }
 
 bool UACEPluginSubsystem::RunItemToolsCommand(const FString& Arguments)
@@ -112,17 +126,42 @@ TSharedPtr<FJsonObject> UACEPluginSubsystem::ItemToolsSnapshot(FACEClientPlugin*
 {
     auto S=Policy?Snapshot():MakeShared<FJsonObject>();auto* C=GetGameInstance()->GetSubsystem<UACEClientSubsystem>();auto Session=C->GetSession();
     const double Now=FPlatformTime::Seconds();auto Builtin=Find(TEXT("itemtools"));auto* P=Policy?Policy:Builtin.Get();
+    const bool Merging=!Policy&&P&&String(P->Profile,TEXT("mode"))==TEXT("merge");
     auto* PC=Cast<AACEPlayerController>(GetGameInstance()->GetFirstLocalPlayerController());
     if(!Policy)
     {
         S->SetNumberField(TEXT("time"),Now);S->SetBoolField(TEXT("ready"),!P||Now>=P->NextAction);
         S->SetBoolField(TEXT("busy"),C->IsUseBusy()||PendingSpell||ConfirmedBuffAckAt||(PC&&(PC->IsWorldTransitionActive()||PC->IsUseApproachActive())));
-        S->SetObjectField(TEXT("position"),MakeShared<FJsonObject>());ExtendSnapshot(S);
+        if(!Merging){S->SetObjectField(TEXT("position"),MakeShared<FJsonObject>());ExtendSnapshot(S);}
     }
-    S->SetNumberField(TEXT("it_currency"),Session->GetVendorCurrencyCount());
     S->SetNumberField(TEXT("it_failure_serial"),Session->GetInventoryFailureSerial());
     S->SetNumberField(TEXT("it_failure_item"),uint32(Session->GetInventoryFailureItem()));
     S->SetNumberField(TEXT("it_failure_error"),Session->GetInventoryFailureError());
+    if(Merging)
+    {
+        S->SetNumberField(TEXT("action_serial"),ActionSerial);
+        S->SetNumberField(TEXT("action_error"),LastActionError);
+        S->SetBoolField(TEXT("portal_space"),MetaPortalSpace);
+        TArray<TSharedPtr<FJsonValue>> Stacks;
+        for(const auto& Pair:Session->GetWorldObjects())
+        {
+            const auto& Item=Pair.Value;
+            if(Item.MaxStackSize<=1||!IsOwnedPluginItem(Item))continue;
+            const int32 Count=FMath::Max(1,Item.StackSize);
+            auto Row=MakeShared<FJsonObject>();
+            Row->SetNumberField(TEXT("id"),uint32(Item.Guid));
+            Row->SetNumberField(TEXT("wcid"),Item.WeenieClassId);
+            Row->SetNumberField(TEXT("count"),Count);
+            Row->SetNumberField(TEXT("max_stack"),Item.MaxStackSize);
+            Row->SetStringField(TEXT("name"),ACERetailObjectNames::Name(Item));
+            // Full targets still belong in the receipt view.
+            Row->SetBoolField(TEXT("transferable"),Count<Item.MaxStackSize&&Transferable(C,Item));
+            Stacks.Add(MakeShared<FJsonValueObject>(Row));
+        }
+        S->SetArrayField(TEXT("inventory"),Stacks);
+        return S;
+    }
+    S->SetNumberField(TEXT("it_currency"),Session->GetVendorCurrencyCount());
     TArray<TSharedPtr<FJsonValue>> Targets;
     FACEPosition Here=C->GetPlayerPosition();if(PC)PC->TryGetLocallyPredictedPosition(Here);
     ExtendItemInventorySnapshot(S);
@@ -139,20 +178,7 @@ TSharedPtr<FJsonObject> UACEPluginSubsystem::ItemToolsSnapshot(FACEClientPlugin*
         Targets.Add(MakeShared<FJsonValueObject>(J));
     }
     S->SetArrayField(TEXT("it_objects"),Targets);
-    TSet<FString> Wanted;
-    if(P){Wanted.Add(String(P->Profile,TEXT("buy_name")));const TArray<TSharedPtr<FJsonValue>>* Supplies=nullptr;
-        if(P->Profile->TryGetArrayField(TEXT("restock"),Supplies))for(const auto& Row:*Supplies)Wanted.Add(String(Row->AsObject(),TEXT("name")));}
-    TArray<TSharedPtr<FJsonValue>> Stock;const auto Merchandise=C->GetVendorMerchandise();
-    for(const auto& V:S->GetArrayField(TEXT("vendor_stock")))
-    {
-        auto J=MakeShared<FJsonObject>(*V->AsObject());int32 Room=0;
-        for(const auto& Item:Merchandise)if(Item.Guid==Guid(J,TEXT("id"))&&Wanted.Contains(String(J,TEXT("name"))))
-        {
-            Room=PurchaseRoom(C,Item);break;
-        }
-        J->SetNumberField(TEXT("room"),Room);Stock.Add(MakeShared<FJsonValueObject>(J));
-    }
-    S->SetArrayField(TEXT("vendor_stock"),Stock);return S;
+    return S;
 }
 
 bool UACEPluginSubsystem::ExecuteItemTools(FACEClientPlugin& P,const TSharedPtr<FJsonObject>& I)
@@ -172,6 +198,10 @@ bool UACEPluginSubsystem::ExecuteItemTools(FACEClientPlugin& P,const TSharedPtr<
     const double RawAmount=Number(I,TEXT("amount"),1);
     if(RawAmount<1||RawAmount>100000||FMath::FloorToDouble(RawAmount)!=RawAmount)return Fail(TEXT("Invalid transfer quantity."));
     const int32 Amount=int32(RawAmount);const int32 Vendor=C->GetOpenVendorGuid();
+    const bool Converting=P.Id==TEXT("itemtools")&&String(P.Profile,TEXT("mode"))==TEXT("convert_peas");
+    if(Converting&&(!HasMMDVendor(C)||Vendor!=Guid(P.Profile,TEXT("vendor_id"))
+        ||((Action==TEXT("it_sell")||Action==TEXT("it_split"))&&(!Found||!IsPea(Item)))))
+        return Fail(TEXT("Pea or MMD vendor changed; conversion stopped."));
     if(Action==TEXT("it_refresh_chest"))
     {if(!Nearby()||!Target.IsOpenable())return Fail(TEXT("Chest is no longer available."));Appraisals.Remove(TargetId);C->RequestBackgroundAppraisal(TargetId);P.NextAction=FPlatformTime::Seconds()+1;return true;}
     if(Action==TEXT("it_close"))
@@ -187,25 +217,34 @@ bool UACEPluginSubsystem::ExecuteItemTools(FACEClientPlugin& P,const TSharedPtr<
         if(!Vendor||Vendor!=Guid(I,TEXT("vendor")))return Fail(TEXT("Vendor changed; purchase stopped."));
         const auto Stock=C->GetVendorMerchandise();const auto* V=Stock.FindByPredicate([&](const auto& O){return O.Guid==Id;});
         bool ServerBank=false;P.Profile->TryGetBoolField(TEXT("server_bank"),ServerBank);
-        if(!V||Amount>ACEInventoryRules::VendorPurchaseLimit(*V)||(!ServerBank&&ACEVendorPricing::VendorSellCost(*V,Amount,C->GetVendorSellRate())>uint32(FMath::Max(0,Session->GetVendorCurrencyCount()))))return Fail(TEXT("Vendor stock or currency changed; purchase stopped."));
+        const int32 Funds=Converting?FMath::Max(Session->GetVendorCurrencyCount(),Session->GetVendorPurchaseFunds()):Session->GetVendorCurrencyCount();
+        if(!V||(Converting&&!IsMMD(*V))||Amount>ACEInventoryRules::VendorPurchaseLimit(*V)||((!ServerBank||Converting)&&ACEVendorPricing::VendorSellCost(*V,Amount,C->GetVendorSellRate())>uint32(FMath::Max(0,Funds))))return Fail(TEXT("Vendor stock or currency changed; purchase stopped."));
         if(PurchaseRoom(C,*V)<Amount)return Fail(TEXT("Inventory space changed; purchase stopped."));
         C->SendBuyItems(Vendor,{{Amount,Id}});
     }
     else if(Action==TEXT("it_sell"))
     {
         if(!Found||!Transferable(C,Item)||!Vendor||Vendor!=Guid(I,TEXT("vendor"))||!Session->CanVendorBuyItem(Item)||Amount!=FMath::Max(1,Item.StackSize))return Fail(TEXT("Sale changed; no items sold. Partial stacks must be split first."));
+        const auto Space=VendorSpace(C);
+        const int32 Payout=ACEVendorPricing::VendorBuyPayout(Item,Amount,C->GetVendorBuyRate());
+        if(Payout>Space.PayoutRoom(false))
+            return Fail(FString::Printf(TEXT("Selling %d × %s for %d pyreals needs %d free pack slots. You have %d."),
+                Amount,*ACERetailObjectNames::Name(Item),Payout,1+(Payout-1)/Space.CoinStack,Space.ItemSlots));
         C->SendSellItems(Vendor,{{Amount,Id}});
     }
     else if(Action==TEXT("it_merge"))
     {
         if(!Found||!HasTarget||!Transferable(C,Item)||!Transferable(C,Target)
-            ||Amount>ACEInventoryRules::MergeAmount(Item,Target))return Fail(TEXT("Merge items or stack space changed; merge stopped."));
+            ||Amount>Session->AvailableMergeAmount(Item,Target))return Fail(TEXT("Merge items or stack space changed; merge stopped."));
         C->SendStackableMerge(Id,TargetId,Amount);
     }
     else if(Action==TEXT("it_split"))
     {
         if(!Found||!Transferable(C,Item)||Amount>=Item.StackSize)return Fail(TEXT("Split item changed."));
-        const int32 Pack=C->FindPickupContainer(Id,0,Amount);if(!Pack)return Fail(TEXT("Free one slot in any pack to split a funding stack."));
+        if(Converting&&(!Session->CanVendorBuyItem(Item)||ACEVendorPricing::VendorBuyPayout(Item,Amount,C->GetVendorBuyRate())>VendorSpace(C).PayoutRoom(true)))
+            return Fail(TEXT("Vendor or pack space changed; pea split cancelled."));
+        const int32 Pack=C->PlanInventoryPickup(Id,0,Amount,false).Container;
+        if(!Pack)return Fail(TEXT("Free one slot in any pack to split a funding stack."));
         C->SendStackableSplitToContainer(Id,Pack,0,Amount);
     }
     else if(Action==TEXT("it_key")||Action==TEXT("it_open"))
@@ -226,16 +265,16 @@ bool UACEPluginSubsystem::ExecuteItemTools(FACEClientPlugin& P,const TSharedPtr<
     else if(Action==TEXT("it_pickup"))
     {
         if(!Found||!Nearby()||!Target.IsOpenable()||Target.IsDoor()||Item.ContainerId!=TargetId||C->GetOpenExternalContainerGuid()!=TargetId||Amount>FMath::Max(1,Item.StackSize))return Fail(TEXT("Chest or loot changed; pickup stopped."));
-        const int32 Pack=C->FindPickupContainer(Id,0,Amount);if(!Pack)return Fail(TEXT("All packs are full; chest items remain untouched."));
-        if(Amount<Item.StackSize)
-        {
-            int32 Merge=0;for(const auto& V:C->GetPackItems(Pack))if(Transferable(C,V)&&ACEInventoryRules::MergeAmount(Item,V)>=Amount){Merge=V.Guid;break;}
-            if(Merge)C->SendStackableMerge(Id,Merge,Amount);else C->SendStackableSplitToContainer(Id,Pack,0,Amount);
-        }
-        else C->SendPutItemInContainer(Id,Pack,0);
+        const auto Pickup=C->PlanInventoryPickup(Id,0,Amount);
+        if(!Pickup.Container)return Fail(TEXT("All packs are full; chest items remain untouched."));
+        if(Pickup.MergeTarget)C->SendStackableMerge(Id,Pickup.MergeTarget,Amount);
+        else if(Amount<Item.StackSize)C->SendStackableSplitToContainer(Id,Pickup.Container,0,Amount);
+        else C->SendPutItemInContainer(Id,Pickup.Container,0,false);
     }
     else return Fail(TEXT("Unknown Item Tools action."));
-    P.NextAction=FPlatformTime::Seconds()+.1;return true;
+    // The built-in merge policy waits for both stack updates before dispatching again.
+    P.NextAction=FPlatformTime::Seconds()+(P.Id==TEXT("itemtools")&&Action==TEXT("it_merge")?0.:.1);
+    return true;
 }
 
 void UACEPluginSubsystem::ExtendItemInventorySnapshot(const TSharedPtr<FJsonObject>& S)
@@ -250,6 +289,8 @@ void UACEPluginSubsystem::ExtendItemInventorySnapshot(const TSharedPtr<FJsonObje
             const bool Allowed=Transferable(C,Item);J->SetBoolField(TEXT("transferable"),Allowed);J->SetBoolField(TEXT("attuned"),Item.Attuned!=0);
             J->SetBoolField(TEXT("can_sell"),Allowed&&Session->CanVendorBuyItem(Item));
             J->SetBoolField(TEXT("trade_note"),Item.ItemType==ACEItemType::PromissoryNote);
+            if(IsPea(Item))J->SetBoolField(TEXT("pea"),true);
+            J->SetNumberField(TEXT("payout_per_unit"),ACEVendorPricing::PayoutPerUnit(Item,C->GetVendorBuyRate()));
             J->SetNumberField(TEXT("sell_unit"),ACEVendorPricing::VendorBuyPayout(Item,1,C->GetVendorBuyRate()));
         }
         Inventory.Add(MakeShared<FJsonValueObject>(J));

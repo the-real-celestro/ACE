@@ -1,8 +1,11 @@
 #include "ACESession.h"
+#include "ACERuntimeOptions.h"
 #include "ACEOlthoi.h"
 #include "ACECombatTargeting.h"
 #include "VR/ACEVRLocomotion.h"
 #include "ACEInventoryRules.h"
+#include "ACEEquipmentRules.h"
+#include "ACEVendorPricing.h"
 #include "ACEProfiling.h"
 #include "ACERetailChat.h"
 #include "ACECharacterOptions.h"
@@ -19,6 +22,7 @@
 #include "AddressInfoTypes.h"
 #include "Common/UdpSocketBuilder.h"
 #include "HAL/IConsoleManager.h"
+#include "Misc/ScopeExit.h"
 
 static TAutoConsoleVariable<float> CVarNetworkPumpMs(TEXT("ace.Network.PumpBudgetMs"),.5f,
 	TEXT("Budget for each socket receive pass and the ordered gameplay pass, in milliseconds. A packet finishes atomically; 0 disables the time bound."));
@@ -92,6 +96,8 @@ void FACESession::Disconnect()
 	ManualAppraisalGuid = 0;
 	bBackgroundAppraisalContext = false;
 	PendingInventoryTransfers.Reset();
+	PendingStackMerges.Reset();
+	RecentGiveRequests.Reset();
 	GiveRecipientGuid = 0;
 	Confirmations.Reset();
 	ServerPopups.Reset();
@@ -199,7 +205,7 @@ void FACESession::Disconnect()
 	bEnteredWorldSent = false;
 	PendingEnterCharacterId = 0;
 	bLoginCompleteSent = false;
-	bMoving = false;
+	bMoving = bReportedTranslation = bLocalMissileTravel = false;
 	bForcePositionReporting = false;
 	bHaveReportedPosition = false;
 	bPositionReportingSuspended = false;
@@ -280,6 +286,8 @@ void FACESession::RequestLogOff()
 
 void FACESession::ClearWorldState()
 {
+	PendingStackMerges.Reset();
+	RecentGiveRequests.Reset();
 	ResetBookEditing();
 	Confirmations.Reset();
 	ServerPopups.Reset();
@@ -378,7 +386,7 @@ void FACESession::ClearWorldState()
 	bEnteredWorldSent = false;
 	PendingEnterCharacterId = 0;
 	bLoginCompleteSent = false;
-	bMoving = false;
+	bMoving = bReportedTranslation = bLocalMissileTravel = false;
 	bForcePositionReporting = false;
 	bHaveReportedPosition = false;
 	bPositionReportingSuspended = false;
@@ -476,6 +484,11 @@ void FACESession::Tick(float DeltaSeconds)
 	CheckBookWriteTimeout();
 	for(auto It=PendingInventoryTransfers.CreateIterator();It;++It)
 		if(State!=EACESessionState::InWorld||FPlatformTime::Seconds()>=It.Value())It.RemoveCurrent();
+	if (!PendingStackMerges.IsEmpty())
+	{
+		const double Now = FPlatformTime::Seconds();
+		PendingStackMerges.RemoveAll([Now](const auto& Merge) { return Now >= Merge.ExpiresAt; });
+	}
 	if (PendingEquipmentGuid && FPlatformTime::Seconds() >= PendingEquipmentUntil)
 	{
 		CancelEquipmentSwap();
@@ -601,6 +614,15 @@ void FACESession::Tick(float DeltaSeconds)
 	TickPositionReporting(DeltaSeconds);
 }
 
+bool FACESession::HasPositionReportChanged() const
+{
+	return !bHaveReportedPosition || LastReportedPosition.CellId != PlayerPosition.CellId
+		|| bLastReportedContact != bAutoPosContact
+		|| !LastReportedPosition.Location.Equals(PlayerPosition.Location, .0002)
+		|| !LastReportedPosition.RotationXYZ.Equals(PlayerPosition.RotationXYZ, .0002)
+		|| !FMath::IsNearlyEqual(LastReportedPosition.RotationW, PlayerPosition.RotationW, .0002f);
+}
+
 void FACESession::TickPositionReporting(float DeltaSeconds)
 {
 	if (State == EACESessionState::InWorld && !bLogOffPending && !bPositionReportingSuspended)
@@ -611,11 +633,7 @@ void FACESession::TickPositionReporting(float DeltaSeconds)
 		// change the final pose after StopMovement has cleared those axes.
 		const bool CellOrContactChanged = bHaveReportedPosition
 			&& (LastReportedPosition.CellId != PlayerPosition.CellId || bLastReportedContact != bAutoPosContact);
-		const bool PoseChanged = !bHaveReportedPosition || CellOrContactChanged
-			|| !LastReportedPosition.Location.Equals(PlayerPosition.Location, .0002)
-			|| !LastReportedPosition.RotationXYZ.Equals(PlayerPosition.RotationXYZ, .0002)
-			|| !FMath::IsNearlyEqual(LastReportedPosition.RotationW, PlayerPosition.RotationW, .0002f);
-		// SendVRPose now pairs each tracked sample with its feet. Do not send a
+		// SendVRPose reports changed feet before their tracked sample. Do not send a
 		// second timed report in the same frame; retain normal reporting if the
 		// tracking stream pauses or the headset is disabled.
 		const bool PoseReportsFeet=SupportsVRPoses() && FPlatformTime::Seconds()-LastVRPoseSent<.5;
@@ -623,7 +641,7 @@ void FACESession::TickPositionReporting(float DeltaSeconds)
 		// and MoveToState describe airborne motion; rendering cannot inject extra
 		// airborne placement or unchanged-position heartbeats into retail combat.
 		if (!PoseReportsFeet && bAutoPosContact && (CellOrContactChanged
-			|| (AutoPosTimer >= AutonomousPositionInterval && PoseChanged)))
+			|| (AutoPosTimer >= AutonomousPositionInterval && HasPositionReportChanged())))
 		{
 			SendAutonomousPosition(bAutoPosContact);
 		}
@@ -1097,7 +1115,7 @@ void FACESession::ProcessOrderedS2CPacket(uint32 Sequence, EACEPacketHeaderFlags
 		LastTimeSyncPacketSequence = FMath::Max(LastTimeSyncPacketSequence, Sequence);
 		ApplyServerTime(ServerTicks, ReceivedAt, TEXT("TimeSync"));
 	}
-	for (const FReceivedFragment& Fragment : Fragments) ProcessReceivedFragment(Fragment);
+	for (const FReceivedFragment& Fragment : Fragments) ProcessReceivedFragment(Fragment, ReceivedAt);
 }
 
 void FACESession::RequestMissingS2CPackets(double Now)
@@ -1202,7 +1220,7 @@ void FACESession::ExpireEphemeralMessages(double Now)
 		if (Now - It.Value().UpdatedAt > 5.) It.RemoveCurrent();
 }
 
-void FACESession::ProcessReceivedFragment(const FReceivedFragment& Fragment)
+void FACESession::ProcessReceivedFragment(const FReceivedFragment& Fragment, double ReceivedAt)
 {
 	if (State == EACESessionState::Failed) return;
 	// PacketController::AddReceivedBlobToQueue accepts queues 1..11. Discard
@@ -1236,7 +1254,7 @@ void FACESession::ProcessReceivedFragment(const FReceivedFragment& Fragment)
 	{
 		// A conflicting single-fragment body must not bypass an existing assembly.
 		if (PartialFragments.Contains(Fragment.BlobId)) return;
-		ReceiveGameMessage(Fragment.Data);
+		ReceiveGameMessage(Fragment.Data, ReceivedAt);
 		return;
 	}
 	if (const FPartialMessage* Existing = PartialFragments.Find(Fragment.BlobId))
@@ -1259,6 +1277,7 @@ void FACESession::ProcessReceivedFragment(const FReceivedFragment& Fragment)
 	FPartialMessage& Partial = PartialFragments.FindOrAdd(Fragment.BlobId);
 	Partial.Count = Fragment.Count;
 	Partial.Queue = Fragment.Queue;
+	Partial.FirstReceivedAt = Partial.Parts.IsEmpty() ? ReceivedAt : FMath::Min(Partial.FirstReceivedAt, ReceivedAt);
 	Partial.Parts.Add(Fragment.Index, Fragment.Data);
 	Partial.Bytes += Fragment.Data.Num();
 	PartialMessageBytes += Fragment.Data.Num();
@@ -1270,8 +1289,9 @@ void FACESession::ProcessReceivedFragment(const FReceivedFragment& Fragment)
 		if (!Part) return;
 		Message.Append(*Part);
 	}
+	const double FirstReceivedAt = Partial.FirstReceivedAt;
 	RemovePartialMessage(Fragment.BlobId);
-	ReceiveGameMessage(Message);
+	ReceiveGameMessage(Message, FirstReceivedAt);
 }
 
 void FACESession::SendRequestRetransmit(const TArray<uint32>& MissingSequences)
@@ -1680,8 +1700,18 @@ void FACESession::SendEchoResponse(float ClientTime)
 		Body.GetData(), {}, false, true, ClientId);
 }
 
-void FACESession::HandleGameMessage(const TArray<uint8>& MessageBytes)
+void FACESession::HandleGameMessage(const TArray<uint8>& MessageBytes, double ReceivedAt)
 {
+	const uint64 InventoryBefore = InventoryDataRevision;
+	const int32 ContainerBefore = OpenExternalContainerGuid;
+	const int32 TransfersBefore = PendingInventoryTransfers.Num();
+	ON_SCOPE_EXIT
+	{
+		// Notify after the whole packet is applied. Consumers may schedule work,
+		// but must never dispatch a new inventory action from this callback.
+		if (InventoryDataRevision != InventoryBefore || OpenExternalContainerGuid != ContainerBefore
+			|| PendingInventoryTransfers.Num() != TransfersBefore) OnInventoryStateChanged.Broadcast();
+	};
 	if (MessageBytes.Num() < 4)
 	{
 		return;
@@ -1839,7 +1869,7 @@ void FACESession::HandleGameMessage(const TArray<uint8>& MessageBytes)
 		HandleTurbineChat(Reader);
 		break;
 	case ACEOpcode::GameEvent:
-		HandleGameEvent(Reader);
+		HandleGameEvent(Reader, ReceivedAt);
 		break;
 	case ACEOpcode::PrivateUpdateAttribute:
 		HandlePrivateUpdateAttribute(Reader);
@@ -2015,7 +2045,11 @@ void FACESession::UpsertWorldObject(const FACEWorldObject& Object, bool bForceRe
 	const bool bSameInstance = Existing && (Existing->bPhysicsDescriptionPending
 		|| !Object.bHasPhysicsTimestamps || !Existing->bHasPhysicsTimestamps
 		|| Object.PhysicsTimestamps[ACEPhysicsTimeStamp::Instance] == Existing->PhysicsTimestamps[ACEPhysicsTimeStamp::Instance]);
-	if (Existing && !bSameInstance) PropertyStamps.Remove(Object.Guid);
+	if (Existing && !bSameInstance)
+	{
+		PropertyStamps.Remove(Object.Guid);
+		ForgetObjectEventOrder(Object.Guid);
+	}
 	// A Container=0 quality can precede an expired login item's CreateObject.
 	// Keep that known-inventory clear until its queued instance-stamped delete
 	// is replayed. A new incarnation of an existing object starts fresh.
@@ -2065,7 +2099,11 @@ void FACESession::UpsertWorldObject(const FACEWorldObject& Object, bool bForceRe
         {
             Merged.WielderId = Existing->WielderId;
             Merged.CurrentWieldedLocation = Existing->CurrentWieldedLocation;
-            Merged.ClothingPriority = Existing->ClothingPriority;
+            if (!Merged.bHasClothingPriority && !Merged.ClothingPriority)
+            {
+                Merged.ClothingPriority = Existing->ClothingPriority;
+                Merged.bHasClothingPriority = Existing->bHasClothingPriority;
+            }
         }
 		if (Merged.MaterialType == 0 && Existing->MaterialType != 0)
 		{
@@ -2139,6 +2177,7 @@ void FACESession::UpsertWorldObject(const FACEWorldObject& Object, bool bForceRe
 		}
 	}
 	ApplyPlayerInventoryCapacity(Merged);
+	ConfirmStackCount(Merged.Guid, Existing && !bSameInstance ? MAX_int32 : Merged.StackSize);
 	WorldObjects.Add(Merged.Guid, Merged);
 	// CreateObject can complete after ContainId, or arrive without another
 	// inventory receipt. Refresh cached rows on arrival/replacement as well as
@@ -2235,6 +2274,7 @@ void FACESession::HandleObjectCreate(FACEBinaryReader& Reader, bool bForceRecrea
 	}
 	Obj.StackSize = Decoded.StackSize;
 	Obj.MaxStackSize = Decoded.MaxStackSize;
+	LogGiveUpdate(Obj.Guid, TEXT("ObjectCreate"), Obj.StackSize, Obj.ContainerId);
 	Obj.Structure = Decoded.Structure;
 	Obj.MaxStructure = Decoded.MaxStructure;
 	Obj.SpellDID = Decoded.SpellDID;
@@ -2272,6 +2312,7 @@ void FACESession::HandleObjectCreate(FACEBinaryReader& Reader, bool bForceRecrea
 	Obj.PlacementId = Decoded.PlacementId;
 	Obj.bHasServerPhysicsDescription = Decoded.bHasPhysicsTimestamps;
 	Obj.ClothingPriority = Decoded.ClothingPriority;
+	Obj.bHasClothingPriority = Decoded.bHasClothingPriority;
 	Obj.CurrentWieldedLocation = static_cast<int64>(Decoded.CurrentWieldedLocation);
 	Obj.ValidLocations = static_cast<int64>(Decoded.ValidLocations);
 	Obj.ObjectDescriptionFlags = Decoded.ObjectDescriptionFlags;
@@ -2298,6 +2339,16 @@ void FACESession::HandleObjectCreate(FACEBinaryReader& Reader, bool bForceRecrea
 		Obj.bHasPhysicsTimestamps = true;
 	}
 
+	// SmartBox dispatches each physics category of a repeated description
+	// independently. A newer visual description need not contain a new position.
+	const bool RemoteCreature = !Obj.bIsSelf && (Obj.bIsPlayer || (Obj.ItemType & ACEItemType::Creature)) && !Obj.IsCorpse();
+	const bool Repeated = bSameInstance && !bForceRecreate;
+	bool ApplyPosition = false, ApplyVector = false;
+	bool ApplyMotion = RemoteCreature && Decoded.MovementLength > 0;
+	uint16 ActionStamp = Repeated ? Existing->ReceivedActionStamp : 0;
+	bool HaveActionStamp = Repeated && Existing->bHasReceivedActionStamp;
+	FACEObjectMotionState DescriptorMotion;
+
 	if (bSameInstance && !bForceRecreate)
 	{
 		// A repeated CreateObject is a collection of timestamped physics updates,
@@ -2317,6 +2368,18 @@ void FACESession::HandleObjectCreate(FACEBinaryReader& Reader, bool bForceRecrea
 		{
 			return ACEPhysicsTimeStamp::IsNewer(Existing->PhysicsTimestamps[Index], Obj.PhysicsTimestamps[Index]);
 		};
+		ApplyPosition = RemoteCreature && !Obj.ParentGuid && Obj.bHasPosition && IsNewer(ACEPhysicsTimeStamp::Position);
+		ApplyVector = RemoteCreature && IsNewer(ACEPhysicsTimeStamp::Vector);
+		if (RemoteCreature && (!ApplyMotion || !IsNewer(ACEPhysicsTimeStamp::Movement)))
+		{
+			// Retail only touches either movement stamp when a movement buffer
+			// is present and its movement number advances.
+			Obj.PhysicsTimestamps[ACEPhysicsTimeStamp::Movement] = Existing->PhysicsTimestamps[ACEPhysicsTimeStamp::Movement];
+			Obj.PhysicsTimestamps[ACEPhysicsTimeStamp::ServerControl] = Existing->PhysicsTimestamps[ACEPhysicsTimeStamp::ServerControl];
+			ApplyMotion = false;
+		}
+		ApplyMotion = ApplyMotion && !ACEPhysicsTimeStamp::IsNewer(Obj.PhysicsTimestamps[ACEPhysicsTimeStamp::ServerControl],
+			Existing->PhysicsTimestamps[ACEPhysicsTimeStamp::ServerControl]);
 		if (!IsNewer(ACEPhysicsTimeStamp::ObjDesc)) Obj.Appearance = Existing->Appearance;
 		if (!IsNewer(ACEPhysicsTimeStamp::State)) Obj.PhysicsState = Existing->PhysicsState;
 		if (!IsNewer(ACEPhysicsTimeStamp::Vector))
@@ -2339,6 +2402,7 @@ void FACESession::HandleObjectCreate(FACEBinaryReader& Reader, bool bForceRecrea
 		if (bStaleTeleport || (!IsNewer(ACEPhysicsTimeStamp::Position)
 			&& !(Obj.bIsSelf && IsNewer(ACEPhysicsTimeStamp::ForcePosition))))
 		{
+			ApplyPosition = false;
 			Obj.Position = Existing->Position;
 			Obj.bHasPosition = Existing->bHasPosition;
 			Obj.ParentGuid = Existing->ParentGuid;
@@ -2353,6 +2417,19 @@ void FACESession::HandleObjectCreate(FACEBinaryReader& Reader, bool bForceRecrea
 			if (!IsNewer(Index)) Obj.PhysicsTimestamps[Index] = Existing->PhysicsTimestamps[Index];
 		}
 	}
+	if (ApplyMotion)
+	{
+		FACEBinaryReader Body(Reader.GetData() + Decoded.MovementOffset, Decoded.MovementLength);
+		if (!DecodeMotionBody(Body, Obj.bHasPosition ? &Obj.Position : nullptr, false,
+			ActionStamp, HaveActionStamp, DescriptorMotion)) return;
+	}
+	if (ApplyPosition)
+	{
+		// HandleCreateObject passes contact=true for a repeated world position.
+		Obj.Position.bHasContactState = Obj.Position.bIsGrounded = true;
+		Obj.Position.bHasTeleportSequence = true;
+		Obj.Position.TeleportSequence = Obj.PhysicsTimestamps[ACEPhysicsTimeStamp::Teleport];
+	}
 	if (Existing && (bForceRecreate || (bComparableInstance && !bSameInstance)))
 	{
 		// Retail destroys the prior physics object before publishing the replacement.
@@ -2365,6 +2442,22 @@ void FACESession::HandleObjectCreate(FACEBinaryReader& Reader, bool bForceRecrea
 	}
 
 	UpsertWorldObject(Obj, bForceRecreate);
+	if (ApplyPosition) OnPositionUpdate.Broadcast(Obj.Guid, Obj.Position);
+	if (ApplyMotion)
+	{
+		// A newly created resting/dead body already starts in its held pose.
+		const bool InitialRest = !Repeated && DescriptorMotion.MovementType == 0
+			&& DescriptorMotion.Forward == 0.f && DescriptorMotion.Strafe == 0.f && DescriptorMotion.Turn == 0.f
+			&& ACEMotion::IsHeldRestCommand(Obj.InitialMotionCommand);
+		if (!InitialRest)
+			ApplyReceivedMotion(Obj.Guid, DescriptorMotion, ActionStamp, HaveActionStamp);
+		else if (auto* Created = WorldObjects.Find(Obj.Guid))
+		{
+			Created->ReceivedActionStamp = ActionStamp;
+			Created->bHasReceivedActionStamp = HaveActionStamp;
+		}
+	}
+	if (ApplyVector) OnVectorUpdate.Broadcast(Obj.Guid, Obj.Velocity, Obj.Omega);
 	if(bForceRecreate)OnItemRefreshed.Broadcast(Obj.Guid);
 	ReplayObjectPhysicsEvents(Obj.Guid);
 	Log(FString::Printf(TEXT("ObjectCreate '%s' guid=0x%08X setup=0x%08X parent=0x%08X loc=%d animParts=%d wcid=%d type=0x%08X desc=0x%08X physics=0x%08X placement=%d motionTable=0x%08X motion=0x%08X style=0x%08X usable=0x%08X"),
@@ -2565,7 +2658,8 @@ void FACESession::DeleteWorldObject(int32 Guid)
 		}
 		if (SelectedObject.Guid == Guid) SelectObject(0);
 		VRPoses.Remove(Guid);
-		WorldObjects.Remove(Guid);
+		ConfirmStackCount(Guid, MAX_int32);
+		if (WorldObjects.Remove(Guid)) ForgetObjectEventOrder(Guid);
 		PropertyStamps.Remove(Guid);
 		RemoveFromContainerLists(Guid);
 	}
@@ -2866,7 +2960,7 @@ bool FACESession::RespondToConfirmation(uint32 Type, uint32 Context, bool Accept
 	return true;
 }
 
-void FACESession::HandleGameEvent(FACEBinaryReader& Reader)
+void FACESession::HandleGameEvent(FACEBinaryReader& Reader, double ReceivedAt)
 {
 	if (!Reader.CanRead(12))
 	{
@@ -2900,7 +2994,7 @@ void FACESession::HandleGameEvent(FACEBinaryReader& Reader)
 	case 0x0276: // CharacterConfirmationDone
 		HandleServerDialog(EventType, Reader);
 		break;
-	case 0xF7D1: HandleVRPose(Reader); break;
+	case 0xF7D1: HandleVRPose(Reader, ReceivedAt); break;
 	case 0xF7D2: HandleHealthFeedback(Reader); break;
 	case 0xF7D4: HandleVRRecovery(Reader); break;
 	case 0xF7D5: HandleVRCasting(Reader); break;
@@ -2922,9 +3016,16 @@ void FACESession::HandleGameEvent(FACEBinaryReader& Reader)
 		{
 			const uint32 Version = Reader.ReadUInt32();
 			const uint32 Flags = Reader.ReadUInt32();
-			VRCapabilities = Version == 1 ? Flags & 524287u : 0u;
+			const uint32 Capabilities = Version == 1 ? Flags & 524287u : 0u;
+			const uint32 TrailerBytes = (Capabilities & 32u) ? 8u : 0u;
+			if (Capabilities & 8u)
+			{
+				if (!ApplyVRWorldSnapshot(Reader, TrailerBytes)) break;
+			}
+			else if (!Reader.CanRead(TrailerBytes)) break;
+			if (!(Capabilities & 16u) || ((VRCapabilities ^ Capabilities) & 32768u)) VRPoses.Reset();
+			VRCapabilities = Capabilities;
 			SendVRSubscriptions();
-            if ((VRCapabilities & 8u) != 0) ApplyVRWorldSnapshot(Reader);
 			VRMissileWeapon = 0; VRMissileSpeed = 0.f;
 			if ((VRCapabilities & 32u) && Reader.CanRead(8))
 			{
@@ -3166,6 +3267,7 @@ void FACESession::HandleGameEvent(FACEBinaryReader& Reader)
 		bServerAttackInProgress = false;
 		LastAttackError = Reader.ReadUInt32();
 		++CombatEventRevision;
+		OnAttackDone.Broadcast(LastAttackError);
 		break;
 	case ACEGameEvent::DefenderNotification:
 		HandleCombatDefenderNotification(Reader);
@@ -4999,13 +5101,47 @@ void FACESession::SendTurbineChat(uint32 ChannelId, uint32 ChatType, const FStri
 	SendGameMessage(ACEOpcode::TurbineChat, W.GetData(), ACEQueue::LoginQueue);
 }
 
-int32 FACESession::FindContainerMergeTarget(int32 ItemGuid, int32 ContainerGuid, int32 Amount) const
+int32 FACESession::StackCountWithPendingMerges(const FACEWorldObject& Target) const
+{
+	int32 Count = FMath::Max(1, Target.StackSize);
+	for (const auto& Merge : PendingStackMerges)
+		if (Merge.Target == Target.Guid) Count = FMath::Max(Count, Merge.TargetAfter);
+	return Count;
+}
+
+int32 FACESession::AvailableMergeAmount(const FACEWorldObject& Source, const FACEWorldObject& Target) const
+{
+	const int32 Amount = ACEInventoryRules::MergeAmount(Source, Target);
+	if (!Amount || PendingStackMerges.IsEmpty()) return Amount;
+	return FMath::Min(Amount, FMath::Max(0, Target.MaxStackSize - StackCountWithPendingMerges(Target)));
+}
+
+void FACESession::ConfirmStackCount(int32 Target, int32 Count)
+{
+	PendingStackMerges.RemoveAll([=](const auto& Merge) { return Merge.Target == Target && Merge.TargetAfter <= Count; });
+}
+
+void FACESession::RejectStackMerge(int32 ItemGuid)
+{
+	int32 Index = PendingStackMerges.IndexOfByPredicate([ItemGuid](const auto& Merge) { return Merge.Source == ItemGuid; });
+	// ACE can report the recipient instead if it is stuck, in trade, or no longer stackable.
+	if (Index == INDEX_NONE)
+		Index = PendingStackMerges.IndexOfByPredicate([ItemGuid](const auto& Merge) { return Merge.Target == ItemGuid; });
+	if (Index == INDEX_NONE) return;
+	const auto Rejected = PendingStackMerges[Index];
+	for (int32 I = Index + 1; I < PendingStackMerges.Num(); ++I)
+		if (PendingStackMerges[I].Target == Rejected.Target) PendingStackMerges[I].TargetAfter -= Rejected.Amount;
+	PendingStackMerges.RemoveAt(Index);
+}
+
+int32 FACESession::FindContainerMergeTarget(int32 ItemGuid, int32 ContainerGuid, int32 Amount, bool bIncludeSourcePack) const
 {
 	const auto* Item=WorldObjects.Find(ItemGuid);
 	const auto* Destination=WorldObjects.Find(ContainerGuid);
 	if (!Item || !ContainerGuid || ItemGuid==ContainerGuid || Amount<=0
 		|| !Item->WeenieClassId || Item->MaxStackSize<=1
-		|| Item->ContainerId==ContainerGuid || Item->WielderId || Item->ParentGuid || Item->CurrentWieldedLocation
+		|| (!bIncludeSourcePack && Item->ContainerId==ContainerGuid)
+		|| Item->WielderId || Item->ParentGuid || Item->CurrentWieldedLocation
 		|| Item->StackSize<0 || Amount>FMath::Max(1,Item->StackSize)
 		|| (Destination && !ACEInventoryRules::CheckHookStatus(*Item,*Destination))) return 0;
 	auto Offered=[&](int32 Guid)
@@ -5025,18 +5161,24 @@ int32 FACESession::FindContainerMergeTarget(int32 ItemGuid, int32 ContainerGuid,
 	for(int32 Container:Containers)
 	{
 		if(Offered(Container))continue;
+		if (Container != ContainerGuid)
+		{
+			const auto* Pack = WorldObjects.Find(Container);
+			if (!Pack || (Pack->ContainerId && Pack->ContainerId != ContainerGuid)
+				|| (!Pack->ContainerId && Pack->ParentGuid && Pack->ParentGuid != ContainerGuid)) continue;
+		}
 		TArray<int32> Items;GetPackItemGuids(Container,Items);
 		for(int32 Guid:Items)
 		{
 			const auto* Other=WorldObjects.Find(Guid);
-			if(Other && !Other->WielderId && !Other->ParentGuid && !Other->CurrentWieldedLocation
-				&& Other->StackSize>=0 && !Offered(Guid) && ACEInventoryRules::MergeAmount(*Item,*Other)>=Amount)return Guid;
+			if(Other && Other->ContainerId==Container && !Other->WielderId && !Other->ParentGuid && !Other->CurrentWieldedLocation
+				&& Other->StackSize>=0 && !Offered(Guid) && AvailableMergeAmount(*Item,*Other)>=Amount)return Guid;
 		}
 	}
 	return 0;
 }
 
-void FACESession::SendPutItemInContainer(int32 ItemGuid, int32 ContainerGuid, int32 Placement)
+void FACESession::SendPutItemInContainer(int32 ItemGuid, int32 ContainerGuid, int32 Placement, bool bAutoMerge)
 {
 	if (State != EACESessionState::InWorld || ItemGuid == 0 || ContainerGuid == 0)
 	{
@@ -5065,16 +5207,10 @@ void FACESession::SendPutItemInContainer(int32 ItemGuid, int32 ContainerGuid, in
 			Placement = 0;
 		}
 		const int32 Amount=FMath::Max(1,Item->StackSize);
-		if(const int32 MergeTo=FindContainerMergeTarget(ItemGuid,ContainerGuid,Amount))
-		{SendStackableMerge(ItemGuid,MergeTo,Amount);return;}
-		int32 Count = 0;
-		for (const auto& Pair : WorldObjects)
-		{
-			const auto& Other = Pair.Value;
-			if (Other.Guid != ItemGuid && Other.ContainerId == ContainerGuid
-				&& IsPackSlotItem(Other) == IsPackSlotItem(*Item)) ++Count;
-		}
-		Placement = FMath::Clamp(Placement, 0, Count);
+		if(bAutoMerge)
+			if(const int32 MergeTo=FindContainerMergeTarget(ItemGuid,ContainerGuid,Amount))
+			{SendStackableMerge(ItemGuid,MergeTo,Amount);return;}
+		Placement = FMath::Clamp(Placement, 0, CountContainerSlots(ContainerGuid,IsPackSlotItem(*Item),ItemGuid));
 	}
 	FACEBinaryWriter W;
 	W.WriteUInt32(static_cast<uint32>(ItemGuid));
@@ -5090,6 +5226,12 @@ void FACESession::SendStackableMerge(int32 MergeFromGuid, int32 MergeToGuid, int
 	{
 		return;
 	}
+	const auto* Source = WorldObjects.Find(MergeFromGuid);
+	const auto* Target = WorldObjects.Find(MergeToGuid);
+	if (!Source || !Target || Amount > AvailableMergeAmount(*Source, *Target)) return;
+	// Reserve space only for planning. Displayed counts and ownership still come from the server.
+	PendingStackMerges.Add({MergeFromGuid, MergeToGuid, Amount, StackCountWithPendingMerges(*Target) + Amount,
+		FPlatformTime::Seconds() + 20.});
 	FACEBinaryWriter W;
 	W.WriteUInt32(static_cast<uint32>(MergeFromGuid));
 	W.WriteUInt32(static_cast<uint32>(MergeToGuid));
@@ -5103,9 +5245,7 @@ void FACESession::SendStackableSplitToContainer(int32 StackGuid, int32 Container
 	{
 		return;
 	}
-	TArray<FACEWorldObject> Destination;
-	GetPackItems(ContainerGuid, Destination);
-	Placement = FMath::Clamp(Placement, 0, Destination.Num());
+	Placement = FMath::Clamp(Placement, 0, CountContainerSlots(ContainerGuid,false));
 	FACEBinaryWriter W;
 	W.WriteUInt32(static_cast<uint32>(StackGuid));
 	W.WriteUInt32(static_cast<uint32>(ContainerGuid));
@@ -5279,7 +5419,7 @@ bool FACESession::CanStowEquipmentInContainer(int32 Container, int32 Reserved) c
     const auto* Pack=WorldObjects.Find(Container);
     if(Container!=PlayerGuid && (!Pack || ResolveContainerRoot(Container)!=PlayerGuid
         || TradeSelfItems.Contains(Container) || TradePartnerItems.Contains(Container)))return false;
-    const int32 Capacity=Container==PlayerGuid && (!Pack || Pack->ItemsCapacity==0)?102:Pack->ItemsCapacity;
+    const int32 Capacity=ACEInventoryRules::SlotCapacity(Pack,Container==PlayerGuid,false);
     if(Capacity==-1)return true;
     if(Capacity<=0)return false; // foci occupy pack slots but cannot store equipment
     TSet<int32> Items;
@@ -5323,8 +5463,8 @@ void FACESession::SendGetAndWieldItem(int32 Guid, int64 Loc)
 		| ACEEquipMask::TrinketOne | ACEEquipMask::Cloak | ACEEquipMask::SigilOne
 		| ACEEquipMask::SigilTwo | ACEEquipMask::SigilThree;
 	const bool bWeaponHand = (Loc & WeaponHand) != 0;
-	const uint32 NewCov = ACEInferClothingPriority(Loc, Obj.ItemType);
-	const bool bClothingOrArmor = NewCov != 0;
+	const uint32 NewCov = ACEEquipmentRules::ClothingCoverage(Obj, Loc);
+	const bool bClothingOrArmor = ACEInferClothingPriority(Loc, Obj.ItemType) != 0 || NewCov != 0;
 
 	for (const FACEWorldObject& Eq : Equipped)
 	{
@@ -5356,8 +5496,8 @@ void FACESession::SendGetAndWieldItem(int32 Guid, int64 Loc)
 		else if (bClothingOrArmor)
 		{
 			// Retail Creature_Equipment: Clothing conflicts use ClothingPriority, not EquipMask.
-			const uint32 EqCov = ACEInferClothingPriority(EqLoc, Eq.ItemType);
-			if (EqCov != 0)
+			const uint32 EqCov = ACEEquipmentRules::ClothingCoverage(Eq, EqLoc);
+			if (Eq.bHasClothingPriority || EqCov != 0)
 			{
 				bConflict = (NewCov & EqCov) != 0;
 			}
@@ -5370,7 +5510,7 @@ void FACESession::SendGetAndWieldItem(int32 Guid, int64 Loc)
 		{
 			bConflict = true;
 		}
-		else if ((EqLoc & Loc) != 0 && ACEInferClothingPriority(EqLoc, Eq.ItemType) == 0)
+		else if ((EqLoc & Loc) != 0 && ACEEquipmentRules::ClothingCoverage(Eq, EqLoc) == 0)
 		{
 			bConflict = true;
 		}
@@ -5416,11 +5556,40 @@ void FACESession::SendGiveObjectRequest(int32 TargetGuid, int32 ItemGuid, int32 
 	{
 		return;
 	}
+	const double Now = FPlatformTime::Seconds();
+	for (auto It = RecentGiveRequests.CreateIterator(); It; ++It)
+		if (It.Value() <= Now) It.RemoveCurrent();
+	// A bounded, short-lived receipt trace diagnoses server-specific NPC turn-ins
+	// without changing inventory ownership or imposing a quantity on bulk trades.
+	if (RecentGiveRequests.Num() >= 64 && !RecentGiveRequests.Contains(ItemGuid))
+	{
+		int32 OldestGuid = 0; double OldestUntil = TNumericLimits<double>::Max();
+		for (const auto& Pair : RecentGiveRequests)
+			if (Pair.Value < OldestUntil) { OldestGuid = Pair.Key; OldestUntil = Pair.Value; }
+		RecentGiveRequests.Remove(OldestGuid);
+	}
+	RecentGiveRequests.Add(ItemGuid, Now + 120.0);
+	const auto* Item = WorldObjects.Find(ItemGuid);
+	const auto* Target = WorldObjects.Find(TargetGuid);
+	Log(FString::Printf(TEXT("Give request: item=0x%08X wcid=%d stack=%d amount=%d container=0x%08X target=0x%08X targetWcid=%d"),
+		ItemGuid, Item ? Item->WeenieClassId : 0, Item ? Item->StackSize : -1, Amount,
+		Item ? Item->ContainerId : 0, TargetGuid, Target ? Target->WeenieClassId : 0));
 	FACEBinaryWriter W;
 	W.WriteUInt32(static_cast<uint32>(TargetGuid));
 	W.WriteUInt32(static_cast<uint32>(ItemGuid));
 	W.WriteInt32(Amount);
 	SendGameAction(ACEGameAction::GiveObjectRequest, W.GetData(), ACEQueue::WeenieQueue);
+}
+
+void FACESession::LogGiveUpdate(int32 ItemGuid, const TCHAR* Receipt, int32 StackSize, int32 ContainerGuid)
+{
+	const double* Until = RecentGiveRequests.Find(ItemGuid);
+	if (!Until) return;
+	if (*Until <= FPlatformTime::Seconds()) { RecentGiveRequests.Remove(ItemGuid); return; }
+	const auto* Item = WorldObjects.Find(ItemGuid);
+	Log(FString::Printf(TEXT("Give receipt: item=0x%08X %s stack=%d container=0x%08X previousStack=%d previousContainer=0x%08X known=%d"),
+		ItemGuid, Receipt, StackSize, ContainerGuid, Item ? Item->StackSize : -1,
+		Item ? Item->ContainerId : 0, Item != nullptr));
 }
 
 void FACESession::SendNoLongerViewingContents(int32 ContainerGuid)
@@ -5463,6 +5632,8 @@ void FACESession::SendBuyItems(int32 VendorGuid, const TArray<TPair<int32, int32
 		else Available.Emplace(FMath::Min(Pair.Key,Limit),Pair.Value);
 	}
 	if (Available.IsEmpty()) return;
+	// Only one alternate-currency debit can await the vendor's refresh/UseDone.
+	if (VendorCurrencyWeenie && PendingVendorCurrencyCost) return;
 	FACEBinaryWriter W;
 	W.WriteUInt32(static_cast<uint32>(VendorGuid));
 	W.WriteUInt32(static_cast<uint32>(Available.Num()));
@@ -5475,6 +5646,22 @@ void FACESession::SendBuyItems(int32 VendorGuid, const TArray<TPair<int32, int32
 	// including zero for pyreals. Stock ACE ignores it, but servers that read
 	// the complete retail request cannot process a packet without the trailer.
 	W.WriteUInt32(VendorCurrencyWeenie);
+	if (VendorCurrencyWeenie && VendorReportedCurrencyWeenie == VendorCurrencyWeenie)
+	{
+		// Purely physical currencies reconcile each debit through stack updates.
+		GetVendorCurrencyCount();
+		if (UsesReportedVendorCurrency())
+		{
+			int64 Cost = 0;
+			for (const auto& Row : Available)
+			{
+				const auto& Stock = *VendorMerchandise.FindByPredicate([&](const auto& Item){return Item.Guid == Row.Value;});
+				Cost += ACEVendorPricing::VendorSellCost(Stock, Row.Key, VendorSellRate);
+			}
+			PendingVendorCurrencyCost = int32(FMath::Min<int64>(Cost, MAX_int32));
+			VendorPurseRevision = MAX_uint64;
+		}
+	}
 	SendGameAction(ACEGameAction::Buy, W.GetData(), ACEQueue::WeenieQueue);
 }
 
@@ -6274,7 +6461,7 @@ void FACESession::HandleIdentifyObjectResponse(FACEBinaryReader& Reader)
 		// qualities below take precedence over these descriptor defaults.
 		Info.IntProperties.Add(9, static_cast<int32>(Known.ValidLocations));
 		Info.IntProperties.Add(50, Known.AmmoType);
-		Info.IntProperties.Add(4, Known.ClothingPriority);
+		if (Known.bHasClothingPriority || Known.ClothingPriority) Info.IntProperties.Add(4, Known.ClothingPriority);
 		Info.IntProperties.Add(51, Known.CombatUse);
 		// Material is public descriptor data even when the appraisal omits it.
 		// Preserve it so every examination title uses the same retail item name.
@@ -6553,6 +6740,12 @@ void FACESession::HandleIdentifyObjectResponse(FACEBinaryReader& Reader)
 	Info.Summary = (Header + Summary).TrimStartAndEnd();
 	if (Info.bSuccess) if (auto* Object = WorldObjects.Find(Info.ObjectGuid))
 	{
+		if (const int32* Coverage = Info.IntProperties.Find(4))
+		{
+			Object->ClothingPriority = *Coverage;
+			Object->bHasClothingPriority = true;
+		}
+		if (const int32* Locations = Info.IntProperties.Find(9)) Object->ValidLocations = static_cast<uint32>(*Locations);
 		// An empty stone may omit ItemCurMana. A successful full appraisal
 		// replaces the previous resource reading, including explicit absence.
 		const int32* Current = Info.IntProperties.Find(107), *Maximum = Info.IntProperties.Find(108);
@@ -6605,6 +6798,7 @@ void FACESession::HandleViewContents(FACEBinaryReader& Reader)
 	// because ACE sends root/bag ViewContents before the corresponding creates.
 	const int32 RootGuid = ResolveContainerRoot(ContainerGuid);
 	bool bIsPlayerInventory = (RootGuid == PlayerGuid);
+	if (bIsPlayerInventory && PlayerGuid) ++InventoryDataRevision;
 	// ViewContents is also unsolicited inventory metadata at login. Retail
 	// ClientUISystem::OnViewContents only opens the requested ground object.
 	// In particular, bag A and B may arrive before PlayerDescription and their
@@ -6742,6 +6936,7 @@ void FACESession::HandleApproachVendor(FACEBinaryReader& Reader)
 		return;
 	}
 	const int32 VendorGuid = static_cast<int32>(Reader.ReadUInt32());
+	const bool SameVendor = OpenVendorGuid == VendorGuid;
 	OpenVendorGuid = VendorGuid;
 	VendorMerchandise.Reset();
 	VendorBuyRate = 1.f;
@@ -6762,12 +6957,32 @@ void FACESession::HandleApproachVendor(FACEBinaryReader& Reader)
 		VendorCurrencyWeenie = Reader.ReadUInt32();
 	}
 	VendorCurrencyName.Reset(); VendorCurrencyCount = 0;
+	if (!SameVendor || VendorReportedCurrencyWeenie != VendorCurrencyWeenie)
+	{
+		bVendorCurrencyInInventory = false;
+		bVendorHasSupplementalCurrency = false;
+		PendingVendorCurrencyCost = 0;
+	}
+	VendorReportedCurrencyWeenie = VendorCurrencyWeenie;
 	VendorPurseRevision = MAX_uint64;
 	// altCurrencyCount
 	if (Reader.CanRead(4))
 	{
-		VendorCurrencyCount = Reader.ReadUInt32();
+		VendorCurrencyCount = int32(FMath::Min(Reader.ReadUInt32(), uint32(MAX_int32)));
 	}
+	// Retail supplies the total alternate balance in the vendor profile. Some
+	// servers expose a wallet in addition to physical tokens of the same WCID.
+	// On a fresh quote, detect that extra balance before replacing the old one.
+	if (VendorCurrencyWeenie && !PendingVendorCurrencyCost && !bVendorHasSupplementalCurrency)
+	{
+		VendorServerFunds = 0;
+		const int32 Carried = GetVendorCurrencyCount();
+		bVendorHasSupplementalCurrency = Carried > 0 && VendorCurrencyCount > Carried;
+	}
+	// ACE includes the cost of a purchase awaiting UseDone in this quote.
+	// Keep the quote intact so rejecting a reservation cannot increase it.
+	VendorServerFunds = VendorCurrencyCount;
+	VendorPurseRevision = MAX_uint64;
 	// altCurrency plural name (String16L)
 	if (Reader.CanRead(4))
 	{
@@ -6826,6 +7041,8 @@ void FACESession::HandleApproachVendor(FACEBinaryReader& Reader)
 		Obj.MaterialType = Decoded.MaterialType;
 		Obj.SalvageWorkmanship = Decoded.SalvageWorkmanship;
 		Obj.ValidLocations = static_cast<int64>(Decoded.ValidLocations);
+		Obj.ClothingPriority = Decoded.ClothingPriority;
+		Obj.bHasClothingPriority = Decoded.bHasClothingPriority;
 		Obj.ObjectDescriptionFlags = Decoded.ObjectDescriptionFlags;
 		Obj.PetOwnerId = Decoded.PetOwnerId;
 		Obj.ContainerId = VendorGuid;
@@ -7100,6 +7317,12 @@ void FACESession::HandleUseDone(FACEBinaryReader& Reader)
 {
 	if (!Reader.CanRead(4)) return;
 	const uint32 Err = Reader.ReadUInt32();
+	if (PendingVendorCurrencyCost)
+	{
+		if (!Err) VendorServerFunds = FMath::Max(0, VendorServerFunds - PendingVendorCurrencyCost);
+		VendorPurseRevision = MAX_uint64;
+	}
+	PendingVendorCurrencyCost = 0;
 	ReleaseCursorUse();
 	ClearPendingUse();
 	OnUseDone.Broadcast(Err);
@@ -7137,7 +7360,7 @@ void FACESession::RemoveFromContainerLists(int32 ItemGuid)
 
 bool FACESession::IsPackSlotItem(const FACEWorldObject& Obj)
 {
-	return Obj.ItemsCapacity > 0 || Obj.ContainersCapacity > 0
+	return Obj.ItemsCapacity != 0 || Obj.ContainersCapacity != 0
 		|| (Obj.ItemType & ACEItemType::Container) != 0
 		|| (Obj.ObjectDescriptionFlags & ACEObjectDescFlag::RequiresPackSlot) != 0;
 }
@@ -7320,6 +7543,7 @@ void FACESession::ApplyPlayerInventoryProfile()
         Obj.WielderId = PlayerGuid;
         Obj.CurrentWieldedLocation = Entry.Value.Key;
         Obj.ClothingPriority = Entry.Value.Value;
+        Obj.bHasClothingPriority = true;
         Obj.PlacementPosition = INDEX_NONE;
     }
     LoginEquipment.Reset();
@@ -7419,7 +7643,6 @@ void FACESession::ApplyPropertyDataID(int32 ObjectGuid, uint32 PropertyId, uint3
 
 void FACESession::HandleInventoryPutObjInContainer(FACEBinaryReader& Reader)
 {
-	++InventoryDataRevision;
 	// GameEventItemServerSaysContainId: itemGuid, containerGuid, placement, containerType.
 	if (!Reader.CanRead(16))
 	{
@@ -7429,6 +7652,14 @@ void FACESession::HandleInventoryPutObjInContainer(FACEBinaryReader& Reader)
 	const int32 ContainerGuid = static_cast<int32>(Reader.ReadUInt32());
 	const int32 Placement = Reader.ReadInt32();
 	const int32 ContainerType = Reader.ReadInt32();
+	const auto* GivingItem = WorldObjects.Find(ItemGuid);
+	LogGiveUpdate(ItemGuid, TEXT("ContainId"), GivingItem ? GivingItem->StackSize : -1, ContainerGuid);
+	ApplyInventoryContainment(ItemGuid, ContainerGuid, Placement, ContainerType);
+}
+
+void FACESession::ApplyInventoryContainment(int32 ItemGuid, int32 ContainerGuid, int32 Placement, int32 ContainerType)
+{
+	++InventoryDataRevision;
 	PendingInventoryTransfers.Remove(ItemGuid);
 	InventoryRemovalEvidence.Remove(ItemGuid);
 
@@ -7666,9 +7897,17 @@ void FACESession::HandleInventoryServerSaveFailed(FACEBinaryReader& Reader)
 	const int32 ItemGuid = static_cast<int32>(Reader.ReadUInt32());
 	// A rejection completes this inventory request too. Leaving it pending
 	// needlessly blocks another hand/F attempt until the timeout expires.
+	// ACE also rejects vendor validation with the player's GUID here, followed
+	// by a successful UseDone. Release the reservation on this explicit failure.
+	if (ItemGuid == PlayerGuid && PendingVendorCurrencyCost)
+	{
+		PendingVendorCurrencyCost = 0;
+		VendorPurseRevision = MAX_uint64;
+	}
 	PendingInventoryTransfers.Remove(ItemGuid);
 	if (ItemGuid == PendingEquipmentGuid || PendingEquipmentRemovals.Contains(ItemGuid)) CancelEquipmentSwap();
 
+	RejectStackMerge(ItemGuid);
 	InventoryFailureItem = ItemGuid;
 	InventoryFailureError = Reader.CanRead(4) ? Reader.ReadUInt32() : 0;
 	++InventoryFailureSerial;
@@ -7773,6 +8012,9 @@ void FACESession::HandleInventoryRemoveObject(FACEBinaryReader& Reader)
 
 void FACESession::RemoveInventoryObject(int32 ItemGuid)
 {
+	LogGiveUpdate(ItemGuid, TEXT("RemoveInventoryObject"), 0, 0);
+	// Deleting a consumed source can precede the recipient's new stack count.
+	ConfirmStackCount(ItemGuid, MAX_int32);
 	InventoryRemovalEvidence.Remove(ItemGuid);
 	PendingInventoryTransfers.Remove(ItemGuid);
 	// Whole-item turn-ins have no SetStackSize. Invalidate cached inventories
@@ -7793,7 +8035,7 @@ void FACESession::RemoveInventoryObject(int32 ItemGuid)
 	{
 		ShiftContainerPlacementsAfterRemove(PrevContainer, PrevPlacement, bPackSlots);
 	}
-	WorldObjects.Remove(ItemGuid);
+	if (WorldObjects.Remove(ItemGuid)) ForgetObjectEventOrder(ItemGuid);
 	PropertyStamps.Remove(ItemGuid);
 	ObjectVisibilityDeadlines.Remove(ItemGuid);
 	ClosedContainerItemDeadlines.Remove(ItemGuid);
@@ -7821,11 +8063,17 @@ int32 FACESession::GetVendorCurrencyCount() const
 			const auto* Parent = WorldObjects.Find(Container);
 			Container = Parent ? Parent->ContainerId : 0;
 		}
-		if (Container == PlayerGuid && PlayerGuid) Count += Item.MaxStackSize > 0 ? FMath::Max(0, Item.StackSize) : 1;
+		if (Container == PlayerGuid && PlayerGuid)
+		{
+			bVendorCurrencyInInventory = true;
+			Count += Item.MaxStackSize > 0 ? FMath::Max(0, Item.StackSize) : 1;
+		}
 	}
-	// ApproachVendor deliberately includes currency already spent. Retail's
-	// current purse follows inventory ownership/stack updates, not that snapshot.
+	// Physical purses follow ownership/stack updates. Remember seeing one even
+	// after its last stack disappears, so the opening snapshot cannot revive it.
 	VendorPurseRevision = InventoryDataRevision; VendorPurseWeenie = VendorCurrencyWeenie;
+	if (UsesReportedVendorCurrency())
+		return VendorPurseCount = FMath::Max(0, VendorServerFunds - PendingVendorCurrencyCost);
 	return VendorPurseCount = int32(FMath::Min<int64>(Count, MAX_int32));
 }
 
@@ -7841,6 +8089,8 @@ void FACESession::HandleSetStackSize(FACEBinaryReader& Reader)
 	const int32 Guid = static_cast<int32>(Reader.ReadUInt32());
 	const int32 Stack = static_cast<int32>(Reader.ReadUInt32());
 	const int32 Value = static_cast<int32>(Reader.ReadUInt32());
+	const auto* GivingItem = WorldObjects.Find(Guid);
+	LogGiveUpdate(Guid, TEXT("SetStackSize"), Stack, GivingItem ? GivingItem->ContainerId : 0);
 	if (FACEWorldObject* Obj = WorldObjects.Find(Guid))
 	{
 		Obj->StackSize = Stack;
@@ -7849,6 +8099,7 @@ void FACESession::HandleSetStackSize(FACEBinaryReader& Reader)
 			Obj->StackSize = FMath::Clamp(Obj->StackSize, 0, Obj->MaxStackSize);
 		}
 		Obj->Value = Value;
+		ConfirmStackCount(Guid, Obj->StackSize);
 		if (SelectedObject.bValid && SelectedObject.Guid == Guid)
 		{
 			SelectedObject.Name = Obj->Name;
@@ -7942,6 +8193,11 @@ void FACESession::HandlePublicUpdatePropertyInt(FACEBinaryReader& Reader)
 	{
 		ApplyPlayerIntQuality(Prop, Value);
 	}
+	if (Prop == 12)
+	{
+		const auto* GivingItem = WorldObjects.Find(Guid);
+		LogGiveUpdate(Guid, TEXT("StackSizeQuality"), Value, GivingItem ? GivingItem->ContainerId : 0);
+	}
 	if (Prop == 134)
 	{
 		if (Guid != PlayerGuid) ApplyPlayerKillerStatus(Guid, Value);
@@ -7953,7 +8209,9 @@ void FACESession::HandlePublicUpdatePropertyInt(FACEBinaryReader& Reader)
 		if (Prop == 4) // PropertyInt.ClothingPriority
 		{
 			Obj->ClothingPriority = Value;
+			Obj->bHasClothingPriority = true;
 		}
+		else if (Prop == 9) Obj->ValidLocations = static_cast<uint32>(Value);
 		else if (Prop == 151) Obj->HookType = static_cast<uint16>(Value);
 		else if (Prop == 152) Obj->HookItemTypes = static_cast<uint32>(Value);
 		else if (Prop == 10) // PropertyInt.CurrentWieldedLocation
@@ -7998,6 +8256,7 @@ void FACESession::HandlePublicUpdatePropertyInt(FACEBinaryReader& Reader)
 			{
 				Obj->StackSize = FMath::Clamp(Obj->StackSize, 0, Obj->MaxStackSize);
 			}
+			ConfirmStackCount(Guid, Obj->StackSize);
 		}
 		else if (Prop == 91) // PropertyInt.MaxStructure
 		{
@@ -8140,6 +8399,17 @@ void FACESession::ApplyPropertyInstanceId(int32 Guid, uint32 Prop, int32 Value)
 	{
 		if (Prop == 2) // PropertyInstanceId.Container
 		{
+			LogGiveUpdate(Guid, TEXT("ContainerQuality"), Obj->StackSize, Value);
+			// Retail ACCWeenieObject::OnStatUpdated (InstanceID, 0058E220)
+			// moves an unowned item into slot zero when Container becomes the
+			// player. GDLE returns NPC hand-in remainders this way, and its
+			// return CreateObject can precede the ordered transfer to the NPC.
+			// Owned items and pending moves still wait for their own receipt.
+			if (PlayerGuid && Value == PlayerGuid && !HasPlayerInventoryState(*Obj))
+			{
+				ApplyInventoryContainment(Guid, PlayerGuid, 0, IsPackSlotItem(*Obj) ? 1 : 0);
+				return;
+			}
 			// The ordered inventory event owns removal and insertion, including
 			// Container=0 before a gift/drop. Clearing ownership here loses the
 			// source placement, leaving gaps and duplicate indices on later drags.
@@ -8205,13 +8475,8 @@ const FACEWorldObject* FACESession::FindEquippedItem(int64 LocationMask, int32 I
 
 void FACESession::GetPackItemCounts(TMap<int32, int32>& InOutCounts) const
 {
-	auto IsPack = [](const FACEWorldObject& O)
-	{
-		return O.ItemsCapacity > 0 || O.ContainersCapacity > 0
-			|| (O.ItemType & ACEItemType::Container) != 0
-			|| (O.ObjectDescriptionFlags & ACEObjectDescFlag::RequiresPackSlot) != 0;
-	};
 	TSet<int32> MainSeen;
+	TSet<int32> SideSeen;
 	TSet<int32> ScanContainers;
 	for (auto& Count : InOutCounts)
 	{
@@ -8220,17 +8485,15 @@ void FACESession::GetPackItemCounts(TMap<int32, int32>& InOutCounts) const
 		const auto* Contents = ContainerContents.Find(Count.Key);
 		if (bMain || !Contents) ScanContainers.Add(Count.Key);
 		if (!Contents) continue;
+		SideSeen.Reset();
+		auto& Seen=bMain ? MainSeen : SideSeen;
 		for (const auto& Ref : *Contents)
 		{
+			if(Seen.Contains(Ref.ItemGuid))continue;
+			Seen.Add(Ref.ItemGuid);
 			if (Ref.ContainerType != 0) continue;
 			const auto* O = WorldObjects.Find(Ref.ItemGuid);
-			if (O)
-			{
-				if (bMain) MainSeen.Add(Ref.ItemGuid);
-				if (!IsPack(*O)) ++Count.Value;
-			}
-			// Side packs reserve a slot before ObjectCreate; main pack waits for it.
-			else if (!bMain) ++Count.Value;
+			if (!O || !IsPackSlotItem(*O)) ++Count.Value;
 		}
 	}
 	if (ScanContainers.IsEmpty()) return;
@@ -8239,24 +8502,9 @@ void FACESession::GetPackItemCounts(TMap<int32, int32>& InOutCounts) const
 	{
 		const auto& O = Pair.Value;
 		if (!ScanContainers.Contains(O.ContainerId)) continue;
-		if (O.ContainerId == PlayerGuid && (MainSeen.Contains(O.Guid) || IsPack(O))) continue;
+		if (IsPackSlotItem(O) || (O.ContainerId == PlayerGuid && MainSeen.Contains(O.Guid))) continue;
 		++InOutCounts.FindChecked(O.ContainerId);
 	}
-}
-
-namespace
-{
-    void SortInventoryGuidsByPlacement(TArray<int32>& Guids, const TMap<int32, FACEWorldObject>& Objects)
-    {
-        Guids.Sort([&Objects](int32 GuidA, int32 GuidB)
-        {
-            const auto* A = Objects.Find(GuidA);
-            const auto* B = Objects.Find(GuidB);
-            const int32 Pa = A && A->PlacementPosition >= 0 ? A->PlacementPosition : MAX_int32;
-            const int32 Pb = B && B->PlacementPosition >= 0 ? B->PlacementPosition : MAX_int32;
-            return Pa != Pb ? Pa < Pb : GuidA < GuidB;
-        });
-    }
 }
 
 void FACESession::GetPackItems(int32 ContainerGuid, TArray<FACEWorldObject>& Out) const
@@ -8282,115 +8530,13 @@ void FACESession::GetPlayerPacks(TArray<FACEWorldObject>& Out) const
     TArray<int32> Guids;
     GetPlayerPackGuids(Guids);
     Out.Reset(Guids.Num());
-    for (int32 Guid : Guids) Out.Add(WorldObjects.FindChecked(Guid));
+    for (int32 Guid : Guids)
+        if (const auto* Pack = WorldObjects.Find(Guid)) Out.Add(*Pack);
 }
 
 void FACESession::GetPackItemGuids(int32 ContainerGuid, TArray<int32>& Out) const
 {
-	Out.Reset();
-	TSet<int32> Seen;
-
-	auto IsPackObject = [](const FACEWorldObject& Obj) -> bool
-	{
-		return Obj.ItemsCapacity > 0 || Obj.ContainersCapacity > 0
-			|| (Obj.ItemType & ACEItemType::Container) != 0
-			|| (Obj.ObjectDescriptionFlags & ACEObjectDescFlag::RequiresPackSlot) != 0;
-	};
-
-	// Player main pack: PlayerDescription footer order is retail grid order (not TMap scan).
-	if (ContainerGuid == PlayerGuid)
-	{
-		if (const TArray<FACEContainerItemRef>* Contents = ContainerContents.Find(PlayerGuid))
-		{
-			for (const FACEContainerItemRef& Ref : *Contents)
-			{
-				if (Ref.ContainerType != 0)
-				{
-					continue;
-				}
-				const FACEWorldObject* Obj = WorldObjects.Find(Ref.ItemGuid);
-				if (!Obj)
-				{
-					continue;
-				}
-				if (IsPackObject(*Obj))
-				{
-					Seen.Add(Ref.ItemGuid);
-					continue;
-				}
-				Out.Add(Obj->Guid);
-				Seen.Add(Ref.ItemGuid);
-			}
-		}
-		// Append late creates directly, then sort the combined list only once.
-		for (const TPair<int32, FACEWorldObject>& Pair : WorldObjects)
-		{
-			const FACEWorldObject& Obj = Pair.Value;
-			if (Seen.Contains(Obj.Guid))
-			{
-				continue;
-			}
-			if (Obj.ContainerId == PlayerGuid && !IsPackObject(Obj))
-			{
-				Out.Add(Obj.Guid);
-			}
-		}
-		SortInventoryGuidsByPlacement(Out, WorldObjects);
-		return;
-	}
-
-	// ViewContents is authoritative for corpses / side packs.
-	if (const TArray<FACEContainerItemRef>* Contents = ContainerContents.Find(ContainerGuid))
-	{
-		for (const FACEContainerItemRef& Ref : *Contents)
-		{
-			if (const FACEWorldObject* Obj = WorldObjects.Find(Ref.ItemGuid))
-			{
-				const bool bIsPack = IsPackObject(*Obj) || Ref.ContainerType != 0;
-				if (bIsPack)
-				{
-					Seen.Add(Ref.ItemGuid);
-					continue;
-				}
-				Out.Add(Obj->Guid);
-			}
-			else if (Ref.ContainerType == 0)
-			{
-				Out.Add(Ref.ItemGuid);
-			}
-			Seen.Add(Ref.ItemGuid);
-		}
-		// ACCObjectMaint::ViewObjectContents preserves wire order in IDList.
-		// Missing descriptions still reserve their exact position; sorting by
-		// cached qualities would move those IDs as CreateObject packets arrive.
-		return;
-	}
-
-	// ObjectCreate ContainerId scan (main pack, or pack before ViewContents).
-	for (const TPair<int32, FACEWorldObject>& Pair : WorldObjects)
-	{
-		const FACEWorldObject& Obj = Pair.Value;
-		if (Seen.Contains(Obj.Guid))
-		{
-			continue;
-		}
-		// Physical attachment may arrive before the ordered wield receipt.
-		// Until then, match the authoritative list path above and retain this ID.
-		if (Obj.ContainerId == ContainerGuid)
-		{
-			const bool bIsPack = Obj.ItemsCapacity > 0 || Obj.ContainersCapacity > 0
-				|| (Obj.ItemType & ACEItemType::Container) != 0
-				|| (Obj.ObjectDescriptionFlags & ACEObjectDescFlag::RequiresPackSlot) != 0;
-			if (bIsPack && ContainerGuid == PlayerGuid)
-			{
-				continue;
-			}
-			Out.Add(Obj.Guid);
-		}
-	}
-
-	// Stable-sort ObjectCreate fallback (TMap iteration order is unstable).
-	SortInventoryGuidsByPlacement(Out, WorldObjects);
+	GetInventorySlotGuids(ContainerGuid,false,Out);
 }
 
 void FACESession::GetPlayerPackGuids(TArray<int32>& Out) const
@@ -8400,51 +8546,64 @@ void FACESession::GetPlayerPackGuids(TArray<int32>& Out) const
 
 void FACESession::GetContainerPackGuids(int32 ContainerGuid, TArray<int32>& Out) const
 {
+	GetInventorySlotGuids(ContainerGuid,true,Out);
+}
+
+int32 FACESession::CountContainerSlots(int32 ContainerGuid, bool bPackSlots, int32 Exclude) const
+{
+	TArray<int32> Guids;
+	GetInventorySlotGuids(ContainerGuid,bPackSlots,Guids);
+	return Guids.Num() - int32(Exclude && Guids.Contains(Exclude));
+}
+
+bool FACESession::HasRoomForInventoryMove(const FACEWorldObject& Item, const FACEWorldObject& Destination, int32 Amount) const
+{
+	// Retail WillItemFitInContainer counts the ordinary and side-pack lists separately.
+	const bool bPack = IsPackSlotItem(Item) || Item.IsOpenable();
+	const int32 Capacity = ACEInventoryRules::SlotCapacity(&Destination, Destination.Guid == PlayerGuid, bPack);
+	if (Item.ContainerId == Destination.Guid && Amount == FMath::Max(1, Item.StackSize)) return true;
+	return Capacity == -1 || (Capacity > 0 && CountContainerSlots(Destination.Guid, bPack) < Capacity);
+}
+
+void FACESession::GetInventorySlotGuids(int32 ContainerGuid, bool bPackSlots, TArray<int32>& Out) const
+{
 	Out.Reset();
-	TSet<int32> Seen;
-	// Retail side slots = UseBackpackSlot items (Container + Foci) ordered by PlacementPosition.
-	// GameEventViewContents tags them with ContainerType 1/2. The inventory handlers
-	// reconcile PlacementPosition before these IDs are sorted for presentation.
-	constexpr int32 ContainerType_Container = 1;
-	constexpr int32 ContainerType_Foci = 2;
+	if(!ContainerGuid)return;
+	TMap<int32,int32> Listed;
 	if (const TArray<FACEContainerItemRef>* Contents = ContainerContents.Find(ContainerGuid))
 	{
 		for (const FACEContainerItemRef& Ref : *Contents)
 		{
-			if (Ref.ContainerType != ContainerType_Container && Ref.ContainerType != ContainerType_Foci)
-			{
-				continue;
-			}
 			const auto* Obj = WorldObjects.Find(Ref.ItemGuid);
-			if (!Obj)
-			{
-				continue;
-			}
-			if (Obj->CurrentWieldedLocation != 0)
-			{
-				continue;
-			}
-			Out.Add(Obj->Guid);
-			Seen.Add(Obj->Guid);
+			const bool bPack = Ref.ContainerType != 0 || (Obj && IsPackSlotItem(*Obj));
+			if(Listed.Contains(Ref.ItemGuid))continue;
+			Listed.Add(Ref.ItemGuid,bPack==bPackSlots ? Out.Add(Ref.ItemGuid) : INDEX_NONE);
 		}
+		// ACCObjectMaint::ViewObjectContents preserves order for the side pack
+		// or corpse even if some member descriptions are still missing.
+		if(!bPackSlots && ContainerGuid!=PlayerGuid)return;
 	}
-	for (const TPair<int32, FACEWorldObject>& Pair : WorldObjects)
+	for(const auto& Pair:WorldObjects)
 	{
 		const FACEWorldObject& Obj = Pair.Value;
-		if (Seen.Contains(Obj.Guid))
-		{
-			continue;
-		}
-		const bool bInContainer = Obj.ContainerId == ContainerGuid || Obj.ParentGuid == ContainerGuid;
-		const bool bIsPack = Obj.ItemsCapacity > 0 || Obj.ContainersCapacity > 0
-			|| (Obj.ItemType & ACEItemType::Container) != 0
-			|| (Obj.ObjectDescriptionFlags & ACEObjectDescFlag::RequiresPackSlot) != 0;
-		if (bInContainer && bIsPack && Obj.CurrentWieldedLocation == 0 && Obj.Guid != ContainerGuid)
-		{
+		const bool bInContainer=Obj.ContainerId==ContainerGuid
+			|| (bPackSlots && Obj.ParentGuid==ContainerGuid && !Obj.CurrentWieldedLocation);
+		if(bInContainer && Obj.Guid!=ContainerGuid && IsPackSlotItem(Obj)==bPackSlots && !Listed.Contains(Obj.Guid))
 			Out.Add(Obj.Guid);
-		}
 	}
-	SortInventoryGuidsByPlacement(Out, WorldObjects);
+	auto Placement=[&](int32 Guid)
+	{
+		if(const int32* Index=Listed.Find(Guid))return *Index;
+		const auto* Obj=WorldObjects.Find(Guid);
+		return Obj && Obj->PlacementPosition>=0 ? Obj->PlacementPosition : MAX_int32;
+	};
+	Out.Sort([&](int32 A,int32 B)
+	{
+		const int32 ASlot=Placement(A),BSlot=Placement(B);
+		if(ASlot!=BSlot)return ASlot<BSlot;
+		if(Listed.Contains(A)!=Listed.Contains(B))return Listed.Contains(A);
+		return A<B;
+	});
 }
 
 void FACESession::ApplyServerTime(double ServerTicks, double ReceivedAt, const TCHAR* Source)
@@ -8626,32 +8785,61 @@ void FACESession::HandleUpdateMotion(FACEBinaryReader& Reader)
 	{
 		if (Obj->bHasPhysicsTimestamps && IncomingInstance == Obj->PhysicsTimestamps[ACEPhysicsTimeStamp::Instance])
 		{
-			// CPhysics::SetObjectMovement requires a newer movement number AND
-			// a server-control epoch that has not gone backwards.
-			if (!ACEPhysicsTimeStamp::IsNewer(Obj->PhysicsTimestamps[ACEPhysicsTimeStamp::Movement], IncomingMovement)
-				|| ACEPhysicsTimeStamp::IsNewer(IncomingServerControl, Obj->PhysicsTimestamps[ACEPhysicsTimeStamp::ServerControl]))
+			if (!ACEPhysicsTimeStamp::IsNewer(Obj->PhysicsTimestamps[ACEPhysicsTimeStamp::Movement], IncomingMovement))
 			{
 				return;
 			}
 		}
 	}
 
+	uint16 ActionStamp=0;
+	bool bHaveActionStamp=false;
+	if(const auto* Obj=WorldObjects.Find(Guid);Obj && !Obj->bPhysicsDescriptionPending
+		&& (!Obj->bHasPhysicsTimestamps || Obj->PhysicsTimestamps[ACEPhysicsTimeStamp::Instance]==IncomingInstance))
+	{ActionStamp=Obj->ReceivedActionStamp;bHaveActionStamp=Obj->bHasReceivedActionStamp;}
+	const FACEWorldObject* Mover = WorldObjects.Find(Guid);
+	FACEObjectMotionState Motion;
+	if (!DecodeMotionBody(Reader, Mover && Mover->bHasPosition ? &Mover->Position : nullptr,
+		Guid == PlayerGuid, ActionStamp, bHaveActionStamp, Motion)) return;
+	if (DeferObjectPhysicsEvent(Guid, IncomingInstance, ACEOpcode::UpdateMotion, Reader, PayloadStart)) return;
+	// Commit only after the entire movement body has validated. A malformed
+	// update must not prevent a valid retransmission with the same timestamps.
+	if (FACEWorldObject* Obj = WorldObjects.Find(Guid); Obj && Obj->bHasPhysicsTimestamps)
+	{
+		if (ACEPhysicsTimeStamp::IsNewer(IncomingServerControl, Obj->PhysicsTimestamps[ACEPhysicsTimeStamp::ServerControl]))
+		{
+			// Retail consumes superseded remote commands. Local prediction must
+			// still accept its server-control acknowledgement with the same number.
+			if (Guid != PlayerGuid) Obj->PhysicsTimestamps[ACEPhysicsTimeStamp::Movement] = IncomingMovement;
+			return;
+		}
+		Obj->PhysicsTimestamps[ACEPhysicsTimeStamp::Movement] = IncomingMovement;
+		Obj->PhysicsTimestamps[ACEPhysicsTimeStamp::ServerControl] = IncomingServerControl;
+	}
+
+	if (Guid == PlayerGuid)
+	{
+		ServerControlSeq = IncomingServerControl;
+		// Retail acknowledges its own autonomous echo without restarting local
+		// movement. Remote players still need the same autonomous motion body.
+		if (bAutonomous) return;
+	}
+	ApplyReceivedMotion(Guid, Motion, ActionStamp, bHaveActionStamp);
+}
+
+bool FACESession::DecodeMotionBody(FACEBinaryReader& Reader, const FACEPosition* Origin, bool bLocalPlayer,
+	uint16& ActionStamp, bool& bHaveActionStamp, FACEObjectMotionState& Motion)
+{
 	if (!Reader.CanRead(4))
 	{
-		return;
+		return false;
 	}
 
 	const uint8 MovementType = Reader.ReadUInt8();
 	const uint8 MotionFlags = Reader.ReadUInt8();
 	const uint16 HeaderStyleRaw = Reader.ReadUInt16(); // MovementData.CurrentStyle (MotionStance)
 
-	FACEObjectMotionState Motion;
 	Motion.MovementType = MovementType;
-	uint16 ActionStamp=0;
-	bool bHaveActionStamp=false;
-	if(const auto* Obj=WorldObjects.Find(Guid);Obj && !Obj->bPhysicsDescriptionPending
-		&& (!Obj->bHasPhysicsTimestamps || Obj->PhysicsTimestamps[ACEPhysicsTimeStamp::Instance]==IncomingInstance))
-	{ActionStamp=Obj->ReceivedActionStamp;bHaveActionStamp=Obj->bHasReceivedActionStamp;}
 	if (HeaderStyleRaw != 0)
 	{
 		Motion.CurrentStyle = static_cast<int32>(ACEMotion::ExpandPackedCommand(HeaderStyleRaw));
@@ -8661,12 +8849,12 @@ void FACESession::HandleUpdateMotion(FACEBinaryReader& Reader)
 	{
 		if (!Reader.CanRead(4))
 		{
-			return;
+			return false;
 		}
 
 		const uint32 Packed = Reader.ReadUInt32();
 		const uint32 Flags = Packed & 0x7Fu;
-		const uint32 CommandCount = Packed >> 7;
+		const uint32 CommandCount = (Packed >> 7) & 0x1Fu;
 		uint16 ForwardCommand = 0x0003; // Ready
 		uint16 SideStepCommand = 0;
 		float ForwardSpeed = 1.f;
@@ -8710,7 +8898,7 @@ void FACESession::HandleUpdateMotion(FACEBinaryReader& Reader)
 			|| !ReadFloatIf(0x10u, SideStepSpeed)
 			|| !ReadFloatIf(0x40u, TurnSpeed))
 		{
-			return;
+			return false;
 		}
 
 		if (StyleRaw != 0)
@@ -8722,7 +8910,7 @@ void FACESession::HandleUpdateMotion(FACEBinaryReader& Reader)
 		const int64 CommandBytes = static_cast<int64>(CommandCount) * 8;
 		if (CommandBytes > MAX_int32 || !Reader.CanRead(static_cast<int32>(CommandBytes)))
 		{
-			return;
+			return false;
 		}
 		auto IsLocoOrDoorOrReady = [](uint16 Low) -> bool
 		{
@@ -8736,12 +8924,12 @@ void FACESession::HandleUpdateMotion(FACEBinaryReader& Reader)
 			const uint16 RawCmd = Reader.ReadUInt16();
 			const uint16 PackedActionStamp=Reader.ReadUInt16(); // 15-bit stamp + autonomous bit
 			const float Speed = Reader.ReadFloat();
-			if (!FMath::IsFinite(Speed)) return;
+			if (!FMath::IsFinite(Speed)) return false;
 			// CMotionInterp::HandleMovement processes each action once, independent
 			// of the movement packet sequence, and retains that action's own speed.
 			const uint16 IncomingAction=PackedActionStamp & 0x7FFFu;
 			const uint16 ActionDelta=(IncomingAction-ActionStamp) & 0x7FFFu;
-			if ((Guid==PlayerGuid && (PackedActionStamp & 0x8000u))
+			if ((bLocalPlayer && (PackedActionStamp & 0x8000u))
 				|| (bHaveActionStamp && (ActionDelta==0 || ActionDelta>=0x4000u))) continue;
 			ActionStamp=IncomingAction;bHaveActionStamp=true;
 			const uint32 Full = ACEMotion::ExpandPackedCommand(RawCmd);
@@ -8770,7 +8958,7 @@ void FACESession::HandleUpdateMotion(FACEBinaryReader& Reader)
 		Reader.Align();
 		if ((MotionFlags & 0x01u) != 0)
 		{
-			if (!Reader.CanRead(4)) return;
+			if (!Reader.CanRead(4)) return false;
 			Motion.StickyTargetGuid = static_cast<int32>(Reader.ReadUInt32());
 		}
 
@@ -8866,14 +9054,14 @@ void FACESession::HandleUpdateMotion(FACEBinaryReader& Reader)
 		{
 			if (!Reader.CanRead(4))
 			{
-				return;
+				return false;
 			}
 			Motion.MoveToTargetGuid = static_cast<int32>(Reader.ReadUInt32());
 		}
 		// Origin (cell + xyz), MoveToParameters (flags + six floats), RunRate.
 		if (!Reader.CanRead(16 + 28 + 4))
 		{
-			return;
+			return false;
 		}
 		Motion.MoveToCellId = static_cast<int32>(Reader.ReadUInt32());
 		Motion.MoveToLocalAce.X = Reader.ReadFloat();
@@ -8898,9 +9086,8 @@ void FACESession::HandleUpdateMotion(FACEBinaryReader& Reader)
 		Motion.Forward = FMath::Clamp(FMath::Abs(MoveSpeed), 0.f, 1.f);
 		Motion.MoveToRunRate = RunRate;
 		FACEPosition MoveDestination; MoveDestination.CellId = Motion.MoveToCellId; MoveDestination.Location = Motion.MoveToLocalAce;
-		const FACEWorldObject* Mover = WorldObjects.Find(Guid);
-		const float Distance = Mover && Mover->bHasPosition
-			? FVector::Dist2D(Mover->Position.ToUnrealLocation(1.f), MoveDestination.ToUnrealLocation(1.f)) : 0.f;
+		const float Distance = Origin
+			? FVector::Dist2D(Origin->ToUnrealLocation(1.f), MoveDestination.ToUnrealLocation(1.f)) : 0.f;
 		Motion.UpdateMoveToGait(Distance);
 		// Appearance keys off Forward amount + run flag — ensure a non-zero loco signal
 		// whenever the server is actually moving us (Speed can be tiny but RunRate high).
@@ -8917,7 +9104,7 @@ void FACESession::HandleUpdateMotion(FACEBinaryReader& Reader)
 		// TargetGuid, DesiredHeading, TurnToParameters (flags, speed, desiredHeading).
 		if (!Reader.CanRead(4 + 4 + 4 + 4 + 4))
 		{
-			return;
+			return false;
 		}
 		Motion.MoveToTargetGuid = static_cast<int32>(Reader.ReadUInt32());
 		Motion.TurnToFallbackHeading = Reader.ReadFloat();
@@ -8929,41 +9116,28 @@ void FACESession::HandleUpdateMotion(FACEBinaryReader& Reader)
 	{
 		if (!Reader.CanRead(4 + 4 + 4))
 		{
-			return;
+			return false;
 		}
 		Motion.TurnToFlags = Reader.ReadUInt32();
 		Motion.TurnToSpeed = Reader.ReadFloat();
 		Motion.MoveToDesiredHeading = Reader.ReadFloat();
 	}
 
-	else return; // Unknown movement bodies must not consume a valid sequence.
+	else return false; // Unknown movement bodies must not consume a valid sequence.
 
 	if (Motion.MoveToLocalAce.ContainsNaN() || !FMath::IsFinite(Motion.MoveToDistance)
 		|| !FMath::IsFinite(Motion.MoveToMinDistance)
 		|| !FMath::IsFinite(Motion.MoveToSpeed) || !FMath::IsFinite(Motion.MoveToRunRate)
 		|| !FMath::IsFinite(Motion.MoveToWalkRunThreshold) || !FMath::IsFinite(Motion.MoveToDesiredHeading)
 		|| !FMath::IsFinite(Motion.TurnToSpeed) || Motion.TurnToSpeed < 0.f
-		|| !FMath::IsFinite(Motion.TurnToFallbackHeading)) return;
-	if (DeferObjectPhysicsEvent(Guid, IncomingInstance, ACEOpcode::UpdateMotion, Reader, PayloadStart)) return;
-	// Commit only after the entire movement body has validated. A malformed
-	// update must not prevent a valid retransmission with the same timestamps.
-	if (FACEWorldObject* Obj = WorldObjects.Find(Guid); Obj && Obj->bHasPhysicsTimestamps)
-	{
-		for (const auto& Stamp : {TPair<int32, uint16>(ACEPhysicsTimeStamp::Movement, IncomingMovement),
-			TPair<int32, uint16>(ACEPhysicsTimeStamp::ServerControl, IncomingServerControl)})
-			if (ACEPhysicsTimeStamp::IsNewer(Obj->PhysicsTimestamps[Stamp.Key], Stamp.Value))
-				Obj->PhysicsTimestamps[Stamp.Key] = Stamp.Value;
-	}
+		|| !FMath::IsFinite(Motion.TurnToFallbackHeading)) return false;
+	return true;
+}
 
-	if (Guid == PlayerGuid)
-	{
-		ServerControlSeq = IncomingServerControl;
-		// Retail acknowledges its own autonomous echo without restarting local
-		// movement. Remote players still need the same autonomous motion body.
-		if (bAutonomous) return;
-		if (Motion.MovementType == 0)
-			CurrentForwardCommand = ACEMotion::NormalizeCommand(Motion.ForwardCommand);
-	}
+void FACESession::ApplyReceivedMotion(int32 Guid, FACEObjectMotionState& Motion, uint16 ActionStamp, bool bHaveActionStamp)
+{
+	if (Guid == PlayerGuid && Motion.MovementType == 0)
+		CurrentForwardCommand = ACEMotion::NormalizeCommand(Motion.ForwardCommand);
 	if(auto* Obj=WorldObjects.Find(Guid))
 	{Obj->ReceivedActionStamp=ActionStamp;Obj->bHasReceivedActionStamp=bHaveActionStamp;}
 
@@ -9006,6 +9180,7 @@ void FACESession::HandleUpdateMotion(FACEBinaryReader& Reader)
 		Obj->bDying = bDeath && !Obj->IsCorpse() && !Obj->AllowsDeadPoseInteraction();
 		if (bDeath)
 		{
+			VRPoses.Remove(Guid);
 			Obj->InitialMotionCommand = ACEMotion::Dead;
 			Obj->InitialMotionStyle = ACEMotion::StanceNonCombat;
 			Obj->Velocity = FVector::ZeroVector;
@@ -9168,9 +9343,14 @@ void FACESession::SendTargetedMeleeAttack(int32 TargetGuid, uint32 AttackHeight,
 	++CombatEventRevision;
 }
 
+bool FACESession::IsMissileMovementBlocked() const
+{
+	return ACERuntimeOptions::StationaryMissileAttacks() && (bLocalMissileTravel || bReportedTranslation || !bAutoPosContact);
+}
+
 void FACESession::SendTargetedMissileAttack(int32 TargetGuid, uint32 AttackHeight, float AccuracyLevel)
 {
-	if (State != EACESessionState::InWorld || TargetGuid == 0)
+	if (State != EACESessionState::InWorld || TargetGuid == 0 || IsMissileMovementBlocked())
 	{
 		return;
 	}
@@ -9445,8 +9625,8 @@ void FACESession::SendMoveToState(float Forward, float Strafe, float Turn, bool 
 	AutoPosTimer = 0.f;
 	// Airborne physics remains active even with zero input. Ordinary position
 	// reports resume on landing; negotiated VR tracking reports its own feet.
-	bMoving = !FMath::IsNearlyZero(Forward) || !FMath::IsNearlyZero(Strafe)
-		|| !FMath::IsNearlyZero(Turn) || !bContact;
+	bReportedTranslation = !FMath::IsNearlyZero(Forward) || !FMath::IsNearlyZero(Strafe);
+	bMoving = bReportedTranslation || !FMath::IsNearlyZero(Turn) || !bContact;
 	bAutoPosContact = bContact;
 }
 

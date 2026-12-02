@@ -97,6 +97,7 @@ class ACECLIENT_API UACEUIGameplayBinder : public UObject
 	friend class FACERetailSpellComponentsTest;
 	friend class FACEPanelResizeSocialTest;
 	friend class FACEInventoryUICostTest;
+	friend class FACENPCStackExchangeTest;
 	friend class FACEGameplayRefreshTest;
 	friend class FACEUIWorkloadTest;
 	friend class FACESalvageTest;
@@ -577,6 +578,7 @@ private:
 	UPROPERTY(Transient) TObjectPtr<UScrollBox> KeymapReportScroll;
 	UPROPERTY(Transient) TObjectPtr<UTextBlock> KeymapReportText;
 	bool bKeymapReport = false;
+	bool bKeymapHasCycleConflict = false;
 	UPROPERTY(Transient) TArray<TObjectPtr<UTextBlock>> KeymapDialogLabels;
 	UPROPERTY(Transient) TObjectPtr<UComboBoxString> KeymapFileChoice;
 	TArray<FString> KeymapFiles;
@@ -822,8 +824,9 @@ private:
 	int32 EffectsScrollOffset = 0;
 	bool bEffectsListPositive = true;
 	FACELinkStatus LastLinkStatus;
-	FACECharacterCreation LinkStatusStrings;
-	bool bLoadedLinkStatusStrings = false;
+	FACECharacterCreation StatusPanelStrings;
+	bool bTriedStatusPanelStrings = false;
+	const FACECharacterCreation& GetStatusPanelStrings();
 	double LastLinkPingRequestAt = 0.0;
 	double LastStatusIndicatorRefreshAt = 0.0;
 	UPROPERTY()
@@ -942,7 +945,7 @@ private:
 	bool TryOpenTradeForDraggedItem(const FACEWorldObject& Target, int32 Guid, int32 Amount);
 	int32 GetSelectedItemAmount(int32 Guid) const;
 	void PickupInventoryAmount(int32 Guid, int32 Amount = 0);
-	void MoveInventoryAmount(int32 Guid, int32 Container, int32 Placement, int32 Amount);
+	void MoveInventoryAmount(int32 Guid, int32 Container, int32 Placement, int32 Amount, bool bAutoMerge = true);
 	bool MergeInventoryAmount(int32 Guid, int32 TargetGuid, int32 Amount);
 	bool TryDropInExternalContainer(int32 Guid, int32 Amount, FVector2D Absolute);
 	int32 ResolveInventoryDropPlacement(int32 Guid, int32 Amount, int32 Container, int32 TargetGuid) const;
@@ -1521,7 +1524,7 @@ private:
 	bool DropInventoryInWorld(int32 Guid, int32 Amount, const FVector2D& Absolute);
 	void AddInventoryGuidToVendorSellCart(int32 Guid, int32 Amount = INDEX_NONE);
 	bool CanStageVendorSellItem(int32 Guid) const;
-	bool CanMoveInventoryAmountToContainer(int32 Guid, int32 Container, int32 Amount, int32 MergeTarget = 0) const;
+	bool CanMoveInventoryAmountToContainer(int32 Guid, int32 Container, int32 Amount, int32 MergeTarget = 0, bool bAutoMerge = true) const;
 	void UpdateInventoryContainerDropFeedback(FVector2D CanvasLocalPos);
 	void UpdateVendorSellSplit();
 	void SyncVendorPageVisibility();

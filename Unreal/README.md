@@ -1,144 +1,70 @@
-# AC:Unreal / AC:VR — Unreal project
+# AC:Unreal and AC:VR
 
-**AC:Unreal** is the desktop client; **AC:VR** is the PC VR and native Quest client.
-Both use the **ACEClient** plugin and the shared `ACUnreal` project/module.
-Existing profiles migrate to the renamed save folder without replacing newer settings.
-Launcher artwork and reproducible icon exports are in [Build/Branding](Build/Branding/README.md).
+This is the shared Unreal Engine project for the desktop, PC VR, Quest and
+Android clients. Start here for a Windows editor build. See the [source build guide](../SOURCE_CHECKOUT.md),
+[VR setup](Docs/VR_SETUP.md), [Quest guide](../Quest/README.md) or
+[Android guide](../Mobile/README.md) for other targets.
 
 ## Quick start
 
-**VR build 2026.09.12.3:** see [Rift / SteamVR setup and controls](Docs/VR_SETUP.md)
-and the [implementation review](Docs/VR_PORT_REVIEW.md). `Launch-VR.ps1` builds
-and launches the OpenXR client. A Development client package and matching
-extended server are available under `PackagedVR`. Headset and live combat
-acceptance testing is still required.
+1. Install Unreal Engine 5.8 and Visual Studio with **Game development with C++**,
+   an Unreal-supported MSVC toolset and Windows SDK 10.0.19041 or newer.
+2. Put your retail `client_portal.dat`, `client_cell_1.dat` and optional
+   `client_highres.dat` in `C:\Turbine\Asheron's Call`. Use **Game files** on
+   the [login screen](Docs/LOGIN.md) to select a different folder.
+3. Run `Launch.bat` from this directory. It builds and opens the editor. Use
+   `--build-only` to compile without opening it, or `--dx11` to launch the
+   editor with DirectX 11 for troubleshooting.
+4. Press **Play**, connect to a server, and enter the world. For PC VR, use
+   `Launch-VR.ps1`.
 
-1. Install **Unreal Engine 5.8** (Epic Games Launcher).
-2. Install **Visual Studio 2022** with workload **Game development with C++**, including:
-   - MSVC v143 toolset
-   - **Windows 10/11 SDK (10.0.19041 or newer)** — required or Unreal cannot compile
-3. Put retail DAT files in `C:\Turbine\Asheron's Call\` (`client_portal.dat`, `client_cell_1.dat`, optional `client_highres.dat`).
-4. Close any existing editor instance for this project, then run **`C:\dev\ACE\Unreal\Launch.bat`**.
-5. The launcher builds **ACUnrealEditor Win64 Development** with UE 5.8 before opening the project. If compilation fails, it stops instead of opening old binaries. Unchanged builds only need an incremental check.
-6. Press **Play** → login UI → account / Enter World → WASD.
+Click **Apply** in the in-game Options panel whenever you want to refresh the interface, including when your settings are already saved.
 
-If compile fails with **“No available Windows SDKs”** / **Sdk: not found**, install SDK 10.0.19041 via Visual Studio Installer → Modify → Individual components → *Windows 10 SDK (10.0.19041.0)*, or:
+## Optional AC2 artwork
 
-```bat
-winget install --id Microsoft.WindowsSDK.10.0.19041 --accept-package-agreements
-```
+In **Graphics Options**, browse to your Legions `portal.dat` or paste its path.
+Select **Import** and choose the sky, ground textures, grass textures, interactive grass, tree models and boulder textures independently.
+Ground includes cobblestone roads and matching rock, dirt, sand, snow, ice, moss and lava textures. Unmatched surfaces keep their AC1 artwork.
+Interactive grass uses Legions' meadow clumps at their authored size. Blades bend underfoot on grassy terrain.
+The tree option fits Legions broadleaves, conifers, palms, bare trees and small cut stumps to matching AC1 scenery across Dereth.
+Boulders keep their original shapes and collision. Outdoor changes refresh in game. The sky follows AC1 time and weather.
 
-## Layout
+On startup, the client refreshes existing imports when it finds the matching DATs. If it cannot locate an older installation, import its `portal.dat` once in **Graphics Options** to save the folder for future updates. The importer uses the adjacent `highres.dat` when available and saves the artwork to `Saved/Skies/Legions.sky`.
 
-```
-Unreal/
-  ACUnreal.uproject          ← open this
-  Launch.bat                 ← build and open the current editor client
-  OpenACUnreal.bat           ← UE 5.8 build/launch implementation
-  GenerateProjectFiles.bat    ← optional .sln generation
-  Config/
-  Source/ACUnreal/           ← game module (GameMode, Pawn)
-  Plugins/ACEClient/          ← ACE network + DAT client
-  Content/                    ← add a map here if you want
-```
-
-## What you get on Play
-
-| Piece | Class |
-|-------|--------|
-| Game Mode | `ACUnrealGameMode` (world + terrain presenters) |
-| Controller | `ACEPlayerController` (login UI, WASD, local appearance) |
-| Pawn | `ACUnrealPawn` (capsule + `ACECharacterAppearanceComponent`) |
-
-On **Play**, a separate PIE window opens with the **AC:Unreal** login panel (host/port/account/password). DAT files load when you enter the world, not at Play, so startup is immediate.
-
-The Play window title includes the build version. `Saved/Logs/ACUnreal.log`
-also records `ACEClient BUILD STAMP` from the compiled client module. The
-version in `Plugins/ACEClient/Source/ACEClient/Public/ACEClientBuild.h` and
-`ProjectVersion` / `ProjectDisplayedTitle` in `Config/DefaultGame.ini` must agree.
-Run `Launch.bat --build-only` to compile the same target without opening Unreal.
-
-For diagnosing a Windows DX12 shader-conversion crash, `Launch.bat --dx11`
-opens the editor with DirectX 11 for that launch only. It does not change the
-project renderer or the standalone Quest build. This is a compatibility
-workaround; a successful offline render test does not verify a particular server
-login. The flag can be combined with `--build-only`.
+For controlled comparisons, the [admin sky preview mod](../Source/Mods/LocalSkyPreview/README.md)
+provides `/weather`, `/time set` and `/timelapse [multiplier]`.
 
 ## Windows packaging
 
-Use **Platforms → Windows → Package Project** in UE 5.8. Packaging builds both
-the editor/cooker and the game; close any running game or editor before rebuilding
-its DLLs from the command line.
+Close running game and editor instances. In UE 5.8, use **Platforms → Windows →
+Package Project**, or follow the [command-line build guide](../SOURCE_CHECKOUT.md#windows--pc-vr).
+The cooker generates the required runtime materials automatically.
 
-Commandlets suppress automatic startup of the editor's MCP HTTP listener in
-memory. This lets cooking run while the interactive editor owns port 8000 and
-preserves the saved MCP auto-start preference. No engine plugin changes or port
-changes are required.
-
-The cook automatically generates shader parents under
-`Content/ACE/RuntimeMaterials` using the same factories as the editor. These assets
-are always cooked. Game builds load the compiled parents and bind DAT textures
-through dynamic material instances. The cook also refreshes its asset registry,
-so newly generated parents are included on the first cook.
-Cooked output is written to disk before staging, so assembling the package does
-not depend on the local Zen server remaining alive after the cooker exits.
-
-The map cook list contains the default `Template_Default` startup map. It does
-not include the optional offline Dereth exports: the normal client streams DAT
-terrain and objects at runtime. If using a custom or baked map, add that map to
-**Project Settings → Packaging → List of maps to include in a packaged build**.
-
-The package still needs the retail DAT installation configured in
-`[/Script/ACEClient.ACEDatSubsystem] DatDirectory`. It does not contain those DAT
-files or saved login credentials. Run `Windows/ACUnreal.exe` from the output
-folder, keeping the adjacent `ACUnreal` and `Engine` folders with it.
-
-If login succeeds but character selection stays black, first verify the retail
-DAT installation on that computer. By default it must contain
-`C:/Turbine/Asheron's Call/client_portal.dat` and `client_cell_1.dat` (and
-`client_highres.dat` when installed). The packaged client does not include them.
-Keep the complete extracted package, including
-`ACUnreal/Plugins/ACEClient/Docs/UI/Resolved/*.json`.
-
-Build 2026.09.11.6 keeps the login card visible until character selection is
-ready, displays missing DAT/layout errors, and stops retrying failed indexing
-each frame. Click Login again after correcting a missing DAT installation.
-For a non-default DAT folder, set the following in the game's saved
-`Config/Windows/Engine.ini`, then restart (preserve other settings):
+Keep the full output directory together and run `Windows/ACUnreal.exe`. The
+retail DAT files come from your local installation. For a custom DAT path, set
+`DatDirectory` in the game's saved `Config/Windows/Engine.ini` and restart.
 
 ```ini
 [/Script/ACEClient.ACEDatSubsystem]
 DatDirectory=D:/Games/Asheron's Call
 ```
 
-Collect `ACUnreal.log` from the package's `ACUnreal/Saved/Logs`, or
-`%LOCALAPPDATA%/ACUnreal/Saved/Logs`. The `background index starting` line
-records the DAT folder actually used; `background index failed` and
-`UILayoutResolver: missing resolved layout` identify the two asset failures.
+For login or character-selection problems, check the DAT path and keep
+`ACUnreal/Plugins/ACEClient/Docs/UI/Resolved` with the package. Find
+`ACUnreal.log` under `ACUnreal/Saved/Logs` or `%LOCALAPPDATA%/ACUnreal/Saved/Logs`.
+`ACEClient BUILD STAMP` identifies the compiled client and
+`background index starting` identifies the DAT folder in use.
 
-For shader preparation without a complete package, run `UnrealEditor-Cmd.exe`
-with the project path and `-run=ACEPrepareRuntimeMaterials -unattended`.
-Development packages expose `ACE.Packaging.Materials`,
-`ACE.RetailParity.PortalMaskMaterial`, and `ACE.RetailParity.MeshApplication`
-automation tests. The latter uses the installed retail DAT files to verify
-runtime mesh construction and actual collision traces.
+## Custom map
 
-## First-time editor setup (one-time)
-
-The repo ships **no `.umap` files** (binary assets). Config points at the engine **Open World** template, which loads automatically. For a project-owned map:
-
-1. **File → New Level → Empty Open World** (or Basic).
-2. **Edit → Project Settings → Maps & Modes** → set **Editor Startup Map** and **Game Default Map** to your saved map (e.g. `/Game/Maps/ACUnreal`).
-3. **Window → World Settings → GameMode Override → ACUnrealGameMode** (project default is already set in `Config/DefaultEngine.ini`).
-4. Save the level under `Content/Maps/` (e.g. `ACUnreal`).
-
-## Custom map (optional)
-
-1. Create **File → New Level → Empty Open World** (or Basic).
-2. **World Settings → GameMode Override → ACUnrealGameMode**.
-3. Save as `Content/Maps/Main`, set it as Editor Startup / Game Default Map in Project Settings.
+The project uses the engine's startup map. To add your own, create an Empty
+Open World or Basic level, set `ACUnrealGameMode` as its Game Mode, and save it
+under `Content/Maps`. Set it in **Project Settings → Maps & Modes** and add it
+to the packaging map list if you plan to ship it.
 
 ## Plugin docs
 
-- [Plugins/ACEClient/README.md](Plugins/ACEClient/README.md)
-- [Plugins/ACEClient/Docs/DAT.md](Plugins/ACEClient/Docs/DAT.md)
+- [ACEClient integration](Plugins/ACEClient/README.md)
+- [Client plugins and UCM](Plugins/ACEClient/Docs/Plugins/README.md)
+- [Public Lua API](Plugins/ACEClient/Docs/Plugins/PublicAPI.md)
+- [DAT files](Plugins/ACEClient/Docs/DAT.md)

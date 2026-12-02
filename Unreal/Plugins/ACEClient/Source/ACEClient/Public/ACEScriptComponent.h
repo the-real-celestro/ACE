@@ -76,6 +76,7 @@ public:
 	void InitializeForEnvironment(float InWorldScale);
 	/** Sky particle children inherit their celestial object's before/after draw order. */
 	void SetEnvironmentScriptDrawOrder(uint32 ScriptId, int32 SortPriority);
+	void SetEnvironmentSkyTime(double Seconds) { EnvironmentSkyTime = Seconds; }
 	void SetEnvironmentLighting(const FLinearColor& Ambient, const FLinearColor& SunColor, const FLinearColor& Direction);
 
 	/**
@@ -213,6 +214,7 @@ private:
 	{
 		bool bVRHandFeedback = false;
 		float MaxDegradeDistance = 100.f;
+		bool bCreatureBodyEffect = false;
 		bool bDegraded = false;
 		uint32 InstanceId = 0;
 		/** ParticleEmitterInfo DID (0x32…). */
@@ -285,7 +287,7 @@ private:
 	USceneComponent* GetVRFeedbackAnchor(uint32 ScriptType) const;
 	uint32 ExecutingPlayScript = 0;
 	void CleanupFinishedAudio();
-	void CreateEmitter(const FACEDatAnimationHook& Hook, bool bBlocking, float Intensity, uint32 SourcePlayScript = 0);
+	void CreateEmitter(const FACEDatAnimationHook& Hook, bool bBlocking, float Intensity, uint32 SourcePlayScript = 0, bool bSetupScript = false);
 	void ResolveEmitterParent(FActiveEmitter& Emitter) const;
 	void StartDefaultScripts(bool bIsDoor);
 	/** Map a hook's numbered slot to its active visual instance. */
@@ -369,6 +371,7 @@ private:
 	bool bSuppressRootOmega = false;
 	/** Sky rain/lightning PES — particles sort in front of world geometry (2D SFX). */
 	bool bEnvironmentWeather = false;
+	TOptional<double> EnvironmentSkyTime, PreviousEnvironmentSkyTime;
 	/** Terrain scenery surface luminosity is self-brightness, not a local light.
 	 * Gameplay FX and placed props retain their inferred fill lighting. */
 	bool bAllowInferredParticleLights = true;

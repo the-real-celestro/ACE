@@ -7,7 +7,9 @@
 #include "ACELoadingScreenActor.h"
 #include "ACECharacterAppearanceComponent.h"
 #include "ACEWorldEntityActor.h"
+#include "Dat/ACELandblockMeshBuilder.h"
 #include "ACERegionSceneryActor.h"
+#include "ACEEnvCellActor.h"
 #include "ACEEffectLightSubsystem.h"
 #include "ACEPlayerController.h"
 #include "ACELandblockActor.h"
@@ -181,7 +183,11 @@ void UACEScriptComponent::InitializeFromObject(const FACEWorldObject& Object, fl
 	SetupSoundTableId = 0;
 	if (UACEDatSubsystem* Dat = GetDat())
 	{
-		Dat->TryGetSetupRuntimeMetadata(SetupId, SetupDefaultScript, SetupScriptTableId, SetupSoundTableId);
+		bool bHasPointLight = false;
+		Dat->TryGetSetupRuntimeMetadata(SetupId, SetupDefaultScript, SetupScriptTableId, SetupSoundTableId, &bHasPointLight);
+		const auto* Room = Scenery ? Cast<AACEEnvCellActor>(Scenery->GetOwner()) : nullptr;
+		// The placed fixture supplies this flame's scene light. Keep its particles visible.
+		if (Room && !Room->bSeenOutside && bHasPointLight) bAllowInferredParticleLights = false;
 	}
 	// ObjectCreate/UpdateObject often omit PeTable (0). Players/creatures still need
 	// 0x34000004 so TargetEffects (HealthUpYellow from pools, buffs) resolve.
@@ -207,6 +213,7 @@ void UACEScriptComponent::InitializeFromObject(const FACEWorldObject& Object, fl
 
 void UACEScriptComponent::InitializeForEnvironment(float InWorldScale)
 {
+	EnvironmentSkyTime.Reset(); PreviousEnvironmentSkyTime.Reset();
 	EnvironmentScriptDrawOrder.Reset();
 	WorldScale = FMath::Max(0.01f, InWorldScale);
 	ObjectScale = 1.f;
@@ -1379,7 +1386,8 @@ void UACEScriptComponent::ExecuteHook(
 		break;
 	case EACEAnimationHookType::CreateParticle:
 	case EACEAnimationHookType::CreateBlockingParticle:
-		CreateEmitter(Hook, Hook.Type == EACEAnimationHookType::CreateBlockingParticle, Intensity, SourcePlayScript);
+		CreateEmitter(Hook, Hook.Type == EACEAnimationHookType::CreateBlockingParticle, Intensity, SourcePlayScript,
+			CurrentScriptId != 0 && CurrentScriptId == SetupDefaultScript);
 		break;
 	case EACEAnimationHookType::DestroyParticle:
 		StopEmitter(ResolveEmitterSlot(Hook.Id, SourcePlayScript), true);
@@ -2168,7 +2176,7 @@ FVector UACEScriptComponent::ResolveHookOffsetLocal(const FActiveEmitter& Emitte
 }
 
 void UACEScriptComponent::CreateEmitter(
-	const FACEDatAnimationHook& Hook, bool bBlocking, float Intensity, uint32 SourcePlayScript)
+	const FACEDatAnimationHook& Hook, bool bBlocking, float Intensity, uint32 SourcePlayScript, bool bSetupScript)
 {
 	// ParticleManager::CreateParticleEmitter removes the occupied slot before
 	// SetInfo/SetParenting can fail. Blocking creates leave that slot untouched.
@@ -2245,6 +2253,14 @@ void UACEScriptComponent::CreateEmitter(
 			Emitter.MaxDegradeDistance = Shape->Parts[0].MaxDegradeDistance;
 		}
 	SanitizeInfo(Emitter.Info);
+	const auto* Entity = Cast<AACEWorldEntityActor>(GetOwner());
+	Emitter.bCreatureBodyEffect = bSetupScript && Entity && !Entity->bIsPlayer
+		&& (Entity->ItemType & ACEItemType::Creature) != 0
+		&& Emitter.Info.TotalSeconds <= 0 && Emitter.Info.TotalParticles == 0;
+	// Some living bodies are made of particles. Keep their continuous setup effects
+	// visible across a streamed block, even when their individual sprites have a short LOD.
+	if (Emitter.bCreatureBodyEffect)
+		Emitter.MaxDegradeDistance = FMath::Max(Emitter.MaxDegradeDistance, FACELandblockMeshBuilder::LandblockSize);
 	Emitter.bBlocking = bBlocking;
 	// PropertyFloat.PhysicsScriptIntensity — PeTable tier + Scale/Transparent/UV tween speed.
 	// Do not rewrite Birthrate/particle A,B,C: those are authored for the intensity-selected script.
@@ -2777,7 +2793,8 @@ bool UACEScriptComponent::ShouldDegradeEmitter(const FActiveEmitter& Emitter, co
 	const auto* PC = GetWorld() ? Cast<AACEPlayerController>(GetWorld()->GetFirstPlayerController()) : nullptr;
 	if (PC && PC->IsCameraMapView()) return false;
 	const float Distance = Emitter.MaxDegradeDistance * FMath::Max(1.f, WorldScale);
-	return FVector::DistSquared(ViewLocation, GetEmitterTransform(Emitter).GetLocation()) > FMath::Square(Distance);
+	const FVector Origin = Emitter.bCreatureBodyEffect ? GetOwner()->GetActorLocation() : GetEmitterTransform(Emitter).GetLocation();
+	return FVector::DistSquared(ViewLocation, Origin) > FMath::Square(Distance);
 }
 
 void UACEScriptComponent::SetEmitterDegraded(FActiveEmitter& Emitter, bool bDegraded)
@@ -2920,6 +2937,13 @@ void UACEScriptComponent::TickParticlePresentation(float RenderAhead)
 
 void UACEScriptComponent::TickEmitters(float DeltaTime)
 {
+	double SkyDelta = DeltaTime;
+	if (bEnvironmentWeather && EnvironmentSkyTime.IsSet())
+	{
+		if (PreviousEnvironmentSkyTime.IsSet())
+			SkyDelta = FMath::Max(0.,EnvironmentSkyTime.GetValue()-PreviousEnvironmentSkyTime.GetValue());
+		PreviousEnvironmentSkyTime = EnvironmentSkyTime;
+	}
 	TGuardValue<bool> UpdatingVisuals(bUpdatingParticleVisuals, true);
 	FVector ViewLocation;
 	const bool bHasView = GetParticleViewLocation(ViewLocation);
@@ -2933,14 +2957,15 @@ void UACEScriptComponent::TickEmitters(float DeltaTime)
 	for (int32 EmitterIndex = ActiveEmitters.Num() - 1; EmitterIndex >= 0; --EmitterIndex)
 	{
 		FActiveEmitter& Emitter = ActiveEmitters[EmitterIndex];
-		Emitter.Age += DeltaTime;
+		const double Dt = bEnvironmentWeather && Emitter.RenderSortPriority < 0 ? SkyDelta : DeltaTime;
+		Emitter.Age += Dt;
 		const FTransform Anchor = GetEmitterTransform(Emitter);
 		const FVector EmitterOrigin = Anchor.GetLocation();
 		const FVector ParentDelta = EmitterOrigin - Emitter.LastOrigin;
 		const double DisplacementSquared = FVector::DistSquared(EmitterOrigin, Emitter.LastEmissionOrigin)
 			/ FMath::Square(FMath::Max(1.f, WorldScale));
 		Emitter.LastOrigin = EmitterOrigin;
-		Emitter.TimeSinceEmit += DeltaTime;
+		Emitter.TimeSinceEmit += Dt;
 		const bool bTimed = (Emitter.Info.EmitterType & 1) != 0;
 		const bool bPerMeter = !bTimed && (Emitter.Info.EmitterType & 2) != 0;
 		const bool bEmissionDue = bTimed ? Emitter.TimeSinceEmit > Emitter.Info.Birthrate
@@ -2957,7 +2982,7 @@ void UACEScriptComponent::TickEmitters(float DeltaTime)
 				for (int32 I=Emitter.Particles.Num()-1; I>=0; --I)
 				{
 					auto& Particle=Emitter.Particles[I];
-					Particle.Age += DeltaTime;
+					Particle.Age += Dt;
 					if (Particle.Age >= Particle.Life)
 					{
 						ReleaseParticleVisual(Emitter,Particle);
@@ -2989,7 +3014,7 @@ void UACEScriptComponent::TickEmitters(float DeltaTime)
 		for (int32 ParticleIndex = Emitter.Particles.Num() - 1; ParticleIndex >= 0; --ParticleIndex)
 		{
 			FActiveParticle& Particle = Emitter.Particles[ParticleIndex];
-			Particle.Age += DeltaTime;
+			Particle.Age += Dt;
 			if (Particle.Age >= Particle.Life)
 			{
 				if (Particle.bHoldStill && !Emitter.bStopped)
