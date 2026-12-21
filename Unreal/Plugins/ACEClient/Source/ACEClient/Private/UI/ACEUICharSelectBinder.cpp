@@ -6,6 +6,7 @@
 #include "UI/ACEUIResourceResolver.h"
 #include "ACEClientSubsystem.h"
 #include "ACEDatSubsystem.h"
+#include "ACELobbyArt.h"
 #include "ACESession.h"
 #include "ACEPlayerController.h"
 #include "Blueprint/WidgetTree.h"
@@ -55,8 +56,30 @@ namespace
 
 	// gmCharacterManagementUI sizes rows from the server character-slot limit.
 	constexpr int32 CharSelectOverlayZ = 200;
-	/** Opaque surround for the native-size character-selection panel. */
+	/** Opaque surround while the credits roll (retail black). */
 	const FLinearColor LetterboxBlack = FLinearColor::Black;
+	/** Behind the backdrop until its art loads: retail night blue. */
+	const FLinearColor LetterboxNight = FLinearColor(.006f, .012f, .03f, 1.f);
+
+	/** The full-screen 800x600 backdrop image in the character-management layout. */
+	uint32 FindBackdropImage(const TSharedPtr<FACEUIElement>& El, int32 Depth = 0)
+	{
+		if (!El.IsValid() || Depth > 3) return 0;
+		if (El->Width >= ACEUI::ReferenceWidth && El->Height >= ACEUI::ReferenceHeight)
+		{
+			if ((El->ImageFileId >> 24) == 0x06) return El->ImageFileId;
+			for (const auto& Pair : El->States) if ((Pair.Value.ImageFileId >> 24) == 0x06) return Pair.Value.ImageFileId;
+		}
+		for (const TSharedPtr<FACEUIElement>& Child : El->Children)
+			if (const uint32 Id = FindBackdropImage(Child, Depth + 1)) return Id;
+		return 0;
+	}
+
+	FSlateBrush ColorFill(const FLinearColor& Color)
+	{
+		FSlateBrush Fill; Fill.DrawAs = ESlateBrushDrawType::Box; Fill.TintColor = FSlateColor(Color);
+		return Fill;
+	}
 
 	bool ElementIsOrUnder(const TSharedPtr<FACEUIElement>& Needle, const TSharedPtr<FACEUIElement>& Hay)
 	{
@@ -127,6 +150,12 @@ void UACEUICharSelectBinder::Shutdown()
 	};
 	RemoveOverlay(LetterboxFill);
 	LetterboxFill = nullptr;
+	for (TObjectPtr<UBorder>& B : BackdropTiles) { RemoveOverlay(B.Get()); }
+	BackdropTiles.Reset();
+	BackdropBrushes.Reset();
+	BackdropTexture = nullptr;
+	BackdropExtent = FIntPoint(-1, -1);
+	BackdropSpread = -1;
 	RemoveOverlay(WorldNameImage);
 	WorldNameImage = nullptr;
 	for (TObjectPtr<UBorder>& L : CharNameImages) { RemoveOverlay(L.Get()); }
@@ -559,6 +588,72 @@ void UACEUICharSelectBinder::PlaceListFrameChrome(float LayoutX, float LayoutY, 
 	PlacePart(7, DidListSideEdge, LayoutX + LayoutW - EdgeS, LayoutY + Corner, EdgeS, InnerH);
 }
 
+void UACEUICharSelectBinder::PlaceBackdrop(const TSharedPtr<FACEUIElement>& Root, const FVector2D& ViewSize)
+{
+	const float S = Canvas->GetLastScaleX();
+	if (!BackdropImageId) BackdropImageId = FindBackdropImage(Root);
+	bool bShown = false;
+	if (BackdropImageId && Root.IsValid() && S > KINDA_SMALL_NUMBER && ViewSize.X >= 1.f && ViewSize.Y >= 1.f)
+	{
+		// The authored composition stays one centered block (ApplyEdgeAnchoredLayout); the art
+		// behind it is continued outward to the window edges by ExtendedBackdrop, so the join
+		// at the block's edge is invisible and nothing is letterboxed, cropped or repeated.
+		const int32 ExtraW = FMath::Max(0, Root->Width - ACEUI::ReferenceWidth);
+		const int32 ExtraH = FMath::Max(0, Root->Height - ACEUI::ReferenceHeight);
+		// The art splits where the composition opens up (CharacterSelectColumnShift).
+		const int32 Spread = UACEUIElementManager::CharacterSelectSpread(ExtraW);
+		const int32 Base = (ExtraW - Spread) / 2;
+		const float BlockX = float(Base), BlockY = float(ExtraH / 2);
+		const FIntPoint Extent(ExtraW - Spread - Base + 1, ExtraH - ExtraH / 2 + 1);
+		if (Extent != BackdropExtent || Spread != BackdropSpread || !BackdropTexture)
+		{
+			UACEDatSubsystem* Dat = Canvas->GetGameInstance() ? Canvas->GetGameInstance()->GetSubsystem<UACEDatSubsystem>() : nullptr;
+			if (UTexture2D* Texture = ACELobbyArt::ExtendedBackdrop(Dat, BackdropImageId, Extent.X, Extent.Y, Spread))
+			{
+				BackdropTexture = Texture;
+				BackdropExtent = Extent;
+				BackdropSpread = Spread;
+			}
+		}
+		if (BackdropTexture)
+		{
+			if (BackdropTiles.IsEmpty())
+			{
+				UBorder* Tile = Canvas->WidgetTree->ConstructWidget<UBorder>(UBorder::StaticClass());
+				Tile->SetPadding(FMargin(0.f));
+				BackdropTiles.Add(Tile);
+			}
+			UBorder* Tile = BackdropTiles[0];
+			if (Tile->GetParent() != Canvas->GetElementLayer()) Canvas->GetElementLayer()->AddChild(Tile);
+			const FVector2D TexSize(BackdropTexture->GetSizeX(), BackdropTexture->GetSizeY());
+			FSlateBrush Brush;
+			Brush.DrawAs = ESlateBrushDrawType::Image;
+			Brush.SetResourceObject(BackdropTexture);
+			Brush.ImageSize = TexSize;
+			if (BackdropBrushes.Num() != 1 || !(BackdropBrushes[0] == Brush))
+			{
+				BackdropBrushes = { Brush };
+				Tile->SetBrush(Brush);
+			}
+			Tile->SetVisibility(ESlateVisibility::HitTestInvisible);
+			// One art texel per layout unit, exactly like the block's own elements, so the art
+			// under them lines up with the titles and frames.
+			if (UCanvasPanelSlot* Slot = Cast<UCanvasPanelSlot>(Tile->Slot))
+			{
+				Slot->SetAnchors(FAnchors(0.f, 0.f));
+				Slot->SetAlignment(FVector2D(0.f, 0.f));
+				Slot->SetAutoSize(false);
+				Slot->SetPosition(FVector2D((BlockX - BackdropExtent.X) * S, (BlockY - BackdropExtent.Y) * S));
+				Slot->SetSize(TexSize * S);
+				Slot->SetZOrder(1);
+			}
+			bShown = true;
+		}
+	}
+	for (int32 I = bShown ? 1 : 0; I < BackdropTiles.Num(); ++I)
+		if (BackdropTiles[I]) BackdropTiles[I]->SetVisibility(ESlateVisibility::Collapsed);
+}
+
 void UACEUICharSelectBinder::EnsureOverlays()
 {
 	if (!Canvas || !Canvas->WidgetTree || !Canvas->GetElementLayer())
@@ -569,10 +664,8 @@ void UACEUICharSelectBinder::EnsureOverlays()
 	{
 		LetterboxFill = Canvas->WidgetTree->ConstructWidget<UBorder>(UBorder::StaticClass());
 		LetterboxFill->SetPadding(FMargin(0.f));
-		FSlateBrush Fill;
-		Fill.DrawAs = ESlateBrushDrawType::Box;
-		Fill.TintColor = FSlateColor(LetterboxBlack);
-		LetterboxFill->SetBrush(Fill);
+		LetterboxBrush = ColorFill(LetterboxNight);
+		LetterboxFill->SetBrush(LetterboxBrush);
 		LetterboxFill->SetVisibility(ESlateVisibility::HitTestInvisible);
 		Canvas->GetElementLayer()->AddChild(LetterboxFill);
 	}
@@ -616,11 +709,22 @@ void UACEUICharSelectBinder::RefreshOverlays()
 		for (auto& Array : {&CharNameImages, &CharSlotTops, &CharSlotMiddles, &CharSlotBottoms, &ListFrameParts})
 			for (auto& Widget : *Array) if (Widget) Widget->SetVisibility(ESlateVisibility::Collapsed);
 		for (auto& Pair : ButtonTextImages) Pair.Value->SetVisibility(ESlateVisibility::Collapsed);
+		for (UBorder* Tile : BackdropTiles) if (Tile) Tile->SetVisibility(ESlateVisibility::Collapsed);
+		if (LetterboxFill && !(LetterboxBrush == ColorFill(LetterboxBlack)))
+		{
+			LetterboxBrush = ColorFill(LetterboxBlack);
+			LetterboxFill->SetBrush(LetterboxBrush);
+		}
 		return;
 	}
 
-	// Full-viewport letterbox behind the centered 800×600 panel (viewport pixels —
+	// Full-viewport fill and backdrop behind the panel (viewport pixels —
 	// do not run through PlaceScaled or Scale would inflate past the screen).
+	{
+		TSharedPtr<FACEUIElement> Root = Manager->FindElementByName(TEXT("CharacterManagementField"));
+		if (!Root.IsValid()) Root = Manager->GetSyntheticRoot();
+		PlaceBackdrop(Root, Canvas->GetCachedGeometry().GetLocalSize());
+	}
 	if (LetterboxFill)
 	{
 		const FVector2D Size = Canvas->GetCachedGeometry().GetLocalSize();
@@ -637,6 +741,12 @@ void UACEUICharSelectBinder::RefreshOverlays()
 			Slot->SetPosition(FVector2D::ZeroVector);
 			Slot->SetSize(FVector2D(FMath::Max(1.f, Size.X), FMath::Max(1.f, Size.Y)));
 			Slot->SetZOrder(0);
+		}
+		const FSlateBrush Fill = ColorFill(LetterboxNight);
+		if (!(Fill == LetterboxBrush))
+		{
+			LetterboxBrush = Fill;
+			LetterboxFill->SetBrush(LetterboxBrush);
 		}
 	}
 

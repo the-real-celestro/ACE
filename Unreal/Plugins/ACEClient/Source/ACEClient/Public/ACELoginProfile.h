@@ -8,11 +8,17 @@ struct FACELoginServer
 	int32 Port = 9000;
 	bool bGDLE = false;
 	FString Description, Website, Discord;
+	/** Lobby page tint (ACELobbyArt palette index); -1 until a default is assigned. */
+	int32 Tint = -1;
 };
 
 struct FACELoginAccount
 {
 	FString Id, Username, Password, Alias;
+	/** Lobby presentation only (optional in saved profiles): pinned in Favorites, and the
+	 *  last successful launch (Unix seconds, 0 = never) for the Recent sort. */
+	bool bFavorite = false;
+	int64 LastUsed = 0;
 	/** Alias labels this local entry; authentication always uses Username. */
 	FString DisplayName() const;
 };
@@ -29,6 +35,8 @@ struct FACELoginSettings
 	FString SelectedServerId, SelectedAccountId, DatDirectory;
 	bool bProfileFormat = false;
 	bool bAutoUpdate = false;
+	/** Lobby account sort: "az" (default), "recent", or "custom" (the saved order). */
+	FString AccountSort = TEXT("az");
 	/** Linux opt-in: local passwords are readable by this OS user, not encrypted. */
 	bool bSavePasswordsLocally = false;
 	void MigrateLegacy();

@@ -69,6 +69,7 @@ private:
 	int32 GetCharacterRowHeight() const;
 	void PlaceSlotChrome(int32 SlotIndex, float LayoutX, float LayoutY, float LayoutW, bool bSelected);
 	void PlaceListFrameChrome(float LayoutX, float LayoutY, float LayoutW, float LayoutH);
+	void PlaceBackdrop(const TSharedPtr<FACEUIElement>& Root, const FVector2D& ViewSize);
 	UBorder* EnsureTextImage(TObjectPtr<UBorder>& Slot);
 	void PlaceDatText(UBorder* Border, uint32 FontId, const FString& Text, FColor Color,
 		float BoxX, float BoxY, float BoxW, float BoxH, int32 ZOrder, bool bOutline,
@@ -91,6 +92,18 @@ private:
 
 	UPROPERTY()
 	TObjectPtr<UBorder> LetterboxFill = nullptr;
+	/** Brush last given to LetterboxFill. */
+	FSlateBrush LetterboxBrush;
+	/** The 800x600 backdrop and the mirrored copies that extend it to the window's edges. */
+	UPROPERTY()
+	TArray<TObjectPtr<UBorder>> BackdropTiles;
+	TArray<FSlateBrush> BackdropBrushes;
+	uint32 BackdropImageId = 0;
+	/** The backdrop art continued out to the window edges (ACELobbyArt::ExtendedBackdrop),
+	 *  rebuilt when the extension it needs (BackdropExtent, art pixels per side) changes. */
+	UPROPERTY() TObjectPtr<class UTexture2D> BackdropTexture;
+	FIntPoint BackdropExtent = FIntPoint(-1, -1);
+	int32 BackdropSpread = -1;
 	UPROPERTY()
 	TObjectPtr<UBorder> WorldNameImage = nullptr;
 	UPROPERTY()

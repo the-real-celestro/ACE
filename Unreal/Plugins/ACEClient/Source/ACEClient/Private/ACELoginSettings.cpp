@@ -3,6 +3,8 @@
 #include "HAL/FileManager.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
@@ -12,11 +14,15 @@
 #elif PLATFORM_ANDROID
 #include "Android/AndroidApplication.h"
 #include "Android/AndroidJNI.h"
-#elif PLATFORM_LINUX
+#elif (PLATFORM_LINUX || PLATFORM_MAC)
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
+#endif
+#if PLATFORM_MAC
+#include "ACELoginKeychain.h"
+#include "HAL/PlatformProcess.h"
 #endif
 
 namespace ACELoginSettings
@@ -43,6 +49,62 @@ namespace ACELoginSettings
 		return Valid;
 	}
 #endif
+#if PLATFORM_MAC
+	// Passwords never go into the JSON file on Mac. They are kept together in one
+	// Keychain item per settings file (one access prompt after an app re-sign).
+	static FString KeychainKey(const FString& Path)
+	{
+		return TEXT("logins:") + FPaths::ConvertRelativePathToFull(Path);
+	}
+
+	// Last value read from or written to each Keychain item this session. Every Keychain
+	// call can raise an access prompt, so read once per launch and skip unchanged writes.
+	static TMap<FString, FString>& KeychainCache()
+	{
+		static TMap<FString, FString> Cache;
+		return Cache;
+	}
+
+	static bool SaveKeychainPasswords(const FACELoginSettings& Settings, const FString& Path)
+	{
+		auto Json = MakeShared<FJsonObject>();
+		auto Accounts = MakeShared<FJsonObject>();
+		bool bAny = !Settings.Password.IsEmpty();
+		Json->SetStringField(TEXT("password"), Settings.Password);
+		for (const auto& A : Settings.Accounts)
+		{
+			if (A.Id.IsEmpty() || A.Password.IsEmpty()) continue;
+			Accounts->SetStringField(A.Id, A.Password); bAny = true;
+		}
+		Json->SetObjectField(TEXT("accounts"), Accounts);
+		FString Text;
+		if (bAny && !FJsonSerializer::Serialize(Json, TJsonWriterFactory<>::Create(&Text))) return false;
+		const FString Key = KeychainKey(Path);
+		if (const FString* Cached = KeychainCache().Find(Key); Cached && *Cached == Text) return true;
+		if (!ACELoginKeychain::Write(Key, Text)) return false;
+		KeychainCache().Add(Key, Text);
+		return true;
+	}
+
+	static void LoadKeychainPasswords(FACELoginSettings& Settings, const FString& Path)
+	{
+		FString Text; TSharedPtr<FJsonObject> Json;
+		const FString Key = KeychainKey(Path);
+		if (const FString* Cached = KeychainCache().Find(Key)) Text = *Cached;
+		else if (ACELoginKeychain::Read(Key, Text))
+		{
+			// Re-save once so this build owns the item; later saves this session then never prompt.
+			if (!Text.IsEmpty()) ACELoginKeychain::Write(Key, Text);
+			KeychainCache().Add(Key, Text);
+		}
+		if (Text.IsEmpty()
+			|| !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Json) || !Json) return;
+		Json->TryGetStringField(TEXT("password"), Settings.Password);
+		const TSharedPtr<FJsonObject>* Accounts = nullptr;
+		if (!Json->TryGetObjectField(TEXT("accounts"), Accounts) || !Accounts) return;
+		for (auto& A : Settings.Accounts) (*Accounts)->TryGetStringField(A.Id, A.Password);
+	}
+#endif
 	FString GetPath()
 	{
 		return FPaths::ProjectSavedDir() / TEXT("Login/LastLogin.dat");
@@ -54,7 +116,8 @@ namespace ACELoginSettings
 		Json->SetStringField(TEXT("host"), Settings.Host);
 		Json->SetStringField(TEXT("port"), Settings.Port);
 		Json->SetStringField(TEXT("account"), Settings.Account);
-		const bool SavePasswords = !PLATFORM_LINUX || Settings.bSavePasswordsLocally;
+		// Mac keeps passwords in the Keychain; Linux saves them only when opted in.
+		const bool SavePasswords = PLATFORM_MAC ? false : (!PLATFORM_LINUX || Settings.bSavePasswordsLocally);
 		Json->SetBoolField(TEXT("savePasswordsLocally"), Settings.bSavePasswordsLocally);
 		Json->SetStringField(TEXT("password"), SavePasswords ? Settings.Password : FString());
 		if (Settings.bProfileFormat)
@@ -64,6 +127,7 @@ namespace ACELoginSettings
 			Json->SetStringField(TEXT("selectedAccount"), Settings.SelectedAccountId);
 			Json->SetStringField(TEXT("datDirectory"), Settings.DatDirectory);
 			Json->SetBoolField(TEXT("autoUpdate"), Settings.bAutoUpdate);
+			Json->SetStringField(TEXT("accountSort"), Settings.AccountSort);
 			TArray<TSharedPtr<FJsonValue>> Servers, Accounts;
 			for (const auto& S : Settings.Servers)
 			{
@@ -72,6 +136,7 @@ namespace ACELoginSettings
 				J->SetStringField(TEXT("host"), S.Host); J->SetNumberField(TEXT("port"), S.Port);
 				J->SetBoolField(TEXT("gdle"), S.bGDLE); J->SetStringField(TEXT("description"), S.Description);
 				J->SetStringField(TEXT("website"), S.Website); J->SetStringField(TEXT("discord"), S.Discord);
+				if (S.Tint >= 0) J->SetNumberField(TEXT("tint"), S.Tint); // Optional; older builds ignore it.
 				Servers.Add(MakeShared<FJsonValueObject>(J));
 			}
 			for (const auto& A : Settings.Accounts)
@@ -79,7 +144,10 @@ namespace ACELoginSettings
 				auto J = MakeShared<FJsonObject>();
 				J->SetStringField(TEXT("id"), A.Id);
 				J->SetStringField(TEXT("alias"), A.Alias);
-				J->SetStringField(TEXT("username"), A.Username); J->SetStringField(TEXT("password"), SavePasswords ? A.Password : FString());
+				// Optional lobby fields; older builds ignore unknown keys.
+				if (A.bFavorite) J->SetBoolField(TEXT("favorite"), true);
+				if (A.LastUsed > 0) J->SetNumberField(TEXT("lastUsed"), double(A.LastUsed));
+                J->SetStringField(TEXT("username"), A.Username); J->SetStringField(TEXT("password"), SavePasswords ? A.Password : FString());
 				Accounts.Add(MakeShared<FJsonValueObject>(J));
 			}
 			Json->SetArrayField(TEXT("servers"), Servers); Json->SetArrayField(TEXT("accounts"), Accounts);
@@ -97,8 +165,9 @@ namespace ACELoginSettings
 		LocalFree(Protected.pbData);
 #elif PLATFORM_ANDROID
 		if (!AndroidCrypt(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length(), true, Bytes)) return false;
-#elif PLATFORM_LINUX
-        // Password persistence is opt-in; the local file is owner-readable only.
+#elif (PLATFORM_LINUX || PLATFORM_MAC)
+        // Linux password persistence is opt-in; Mac stores passwords in the Keychain
+        // (see SaveKeychainPasswords). The local file is owner-readable only.
         Bytes.Append(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length());
 #else
 		return false;
@@ -106,7 +175,7 @@ namespace ACELoginSettings
 		const FString Directory = FPaths::GetPath(Path);
 		if (!IFileManager::Get().MakeDirectory(*Directory, true)) return false;
 		const FString TemporaryPath = Path + TEXT(".tmp-") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
-#if PLATFORM_LINUX
+#if (PLATFORM_LINUX || PLATFORM_MAC)
 		// Restrict access when creating the file, before any plaintext is written.
 		const int Fd = open(TCHAR_TO_UTF8(*FPaths::ConvertRelativePathToFull(TemporaryPath)),
 			O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR);
@@ -125,6 +194,9 @@ namespace ACELoginSettings
 #endif
         Saved = Saved && IFileManager::Get().Move(*Path, *TemporaryPath, true, false);
 		if (!Saved) IFileManager::Get().Delete(*TemporaryPath, false, true);
+#if PLATFORM_MAC
+		Saved = Saved && SaveKeychainPasswords(Settings, Path);
+#endif
 		return Saved;
 	}
 
@@ -155,7 +227,7 @@ namespace ACELoginSettings
 			Text = FString(Utf8.Length(), Utf8.Get());
 		}
 		FMemory::Memzero(Plain.GetData(), Plain.Num());
-#elif PLATFORM_LINUX
+#elif (PLATFORM_LINUX || PLATFORM_MAC)
         if (Bytes.Num() > 524288) return false;
         const FUTF8ToTCHAR Utf8(reinterpret_cast<const ANSICHAR*>(Bytes.GetData()), Bytes.Num());
         Text = FString(Utf8.Length(), Utf8.Get());
@@ -170,7 +242,9 @@ namespace ACELoginSettings
 			|| !Json->TryGetStringField(TEXT("port"), Loaded.Port)
 			|| !Json->TryGetStringField(TEXT("account"), Loaded.Account)
 			|| !Json->TryGetStringField(TEXT("password"), Loaded.Password)) return false;
-#if PLATFORM_LINUX
+#if PLATFORM_MAC
+        Loaded.Password.Reset();
+#elif PLATFORM_LINUX
         if (!Loaded.bSavePasswordsLocally) Loaded.Password.Reset();
 #endif
 		double Version = 0;
@@ -183,6 +257,9 @@ namespace ACELoginSettings
 			Json->TryGetStringField(TEXT("datDirectory"), Loaded.DatDirectory);
 			// Missing on existing installations: automatic installation is opt-in.
 			Json->TryGetBoolField(TEXT("autoUpdate"), Loaded.bAutoUpdate);
+			FString Sort;
+			if (Json->TryGetStringField(TEXT("accountSort"), Sort) && (Sort == TEXT("az") || Sort == TEXT("recent") || Sort == TEXT("custom")))
+				Loaded.AccountSort = Sort;
 			const TArray<TSharedPtr<FJsonValue>> *Servers = nullptr, *Accounts = nullptr;
 			if (!Json->TryGetArrayField(TEXT("servers"), Servers) || !Json->TryGetArrayField(TEXT("accounts"), Accounts)
 				|| Servers->Num() > 128 || Accounts->Num() > 512) return false;
@@ -195,6 +272,8 @@ namespace ACELoginSettings
 					|| !(*J)->TryGetNumberField(TEXT("port"), S.Port) || !(*J)->TryGetBoolField(TEXT("gdle"), S.bGDLE)) return false;
 				(*J)->TryGetStringField(TEXT("description"), S.Description); (*J)->TryGetStringField(TEXT("website"), S.Website);
 				(*J)->TryGetStringField(TEXT("discord"), S.Discord); FString Error;
+				int32 Tint = -1;
+				if ((*J)->TryGetNumberField(TEXT("tint"), Tint) && Tint >= 0 && Tint < 32) S.Tint = Tint;
 				if (!ACELoginProfile::ValidateServer(S, Error)) return false;
 				ServerIds.Add(S.Id); Loaded.Servers.Add(MoveTemp(S));
 			}
@@ -205,7 +284,13 @@ namespace ACELoginSettings
 					|| !(*J)->TryGetStringField(TEXT("username"), A.Username) || !(*J)->TryGetStringField(TEXT("password"), A.Password)) return false;
 				// Optional for existing saved logins; identity remains the entry ID.
 				(*J)->TryGetStringField(TEXT("alias"), A.Alias);
-#if PLATFORM_LINUX
+				(*J)->TryGetBoolField(TEXT("favorite"), A.bFavorite);
+				double LastUsed = 0;
+				if ((*J)->TryGetNumberField(TEXT("lastUsed"), LastUsed) && FMath::IsFinite(LastUsed) && LastUsed > 0 && LastUsed < 4102444800.0)
+					A.LastUsed = int64(LastUsed);
+#if PLATFORM_MAC
+                A.Password.Reset();
+#elif PLATFORM_LINUX
                 if (!Loaded.bSavePasswordsLocally) A.Password.Reset();
 #endif
 				AccountIds.Add(A.Id);
@@ -223,6 +308,9 @@ namespace ACELoginSettings
 			if (!Loaded.Accounts.ContainsByPredicate([&](const auto& A) { return A.Id == Loaded.SelectedAccountId; }))
 				Loaded.SelectedAccountId.Reset();
 		}
+#if PLATFORM_MAC
+		LoadKeychainPasswords(Loaded, Path);
+#endif
 		Settings = MoveTemp(Loaded);
 		return true;
 	}

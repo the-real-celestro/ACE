@@ -71,28 +71,54 @@ void UACELoginWidget::DoEnterSelectedCharacter()
 
 void UACELoginWidget::HandleState(EACESessionState NewState)
 {
+	// The retail connect screen's left vial follows the login handshake.
 	switch (NewState)
 	{
-	case EACESessionState::Connecting: SetStatus(TEXT("Connecting...")); break;
-	case EACESessionState::AwaitConnectRequest: SetStatus(TEXT("Awaiting ConnectRequest")); break;
-	case EACESessionState::AwaitCharacterList: SetStatus(TEXT("Waiting for the server's character list...")); break;
+	case EACESessionState::Connecting:
+		SetStatus(TEXT("Connecting..."));
+		ShowConnectScreen();
+		SetConnectStep(.05f, .45f, TEXT("Connecting to server..."));
+		break;
+	case EACESessionState::AwaitConnectRequest:
+		SetStatus(TEXT("Awaiting ConnectRequest"));
+		if (ConnectPhase == 0) SetConnectStep(.45f, .9f, TEXT("Logging in..."));
+		break;
+	case EACESessionState::AwaitCharacterList:
+		SetStatus(TEXT("Waiting for the server's character list..."));
+		MarkConnected(); // The server accepted the connection; the update vial runs while the list arrives.
+		break;
 	case EACESessionState::CharacterSelect:
 		// The controller removes this card only once the DAT screen is ready.
 		// Do not overwrite a loading failure set by its character-list handler.
+		MarkConnected();
 		break;
 	case EACESessionState::EnteringWorld: SetStatus(TEXT("Entering world...")); break;
 	case EACESessionState::InWorld:
 		SetStatus(TEXT("In world"));
+		EndConnectScreen();
 		SetVisibility(ESlateVisibility::Collapsed);
 		break;
 	case EACESessionState::Disconnected:
 	case EACESessionState::Failed:
 	{
 		const auto Session = Client ? Client->GetSession() : nullptr;
-		SetStatus(NewState == EACESessionState::Failed
+		const FString Reason = NewState == EACESessionState::Failed
 			? (Session && !Session->GetConnectionError().IsEmpty() ? Session->GetConnectionError() : TEXT("Connection failed (see log)"))
-			: TEXT("Disconnected"));
+			: TEXT("Disconnected");
+		SetStatus(Reason);
 		SetVisibility(ESlateVisibility::Visible);
+		if (NewState == EACESessionState::Failed && IsConnectScreenVisible())
+		{
+			// Show the reason while the mana drains, then return to the lobby.
+			SetConnectStep(0.f, 0.f, TEXT("Connection failed"));
+			if (ConnectDetail) ConnectDetail->SetText(FText::FromString(Reason));
+			if (ConnectCancelButton) ConnectCancelButton->SetVisibility(ESlateVisibility::Collapsed);
+			ConnectFailTime = 0.f;
+		}
+		else if (NewState == EACESessionState::Disconnected && !bSuppressConnectDisconnect && ConnectFailTime < 0.f)
+		{
+			EndConnectScreen();
+		}
 		break;
 	}
 	default: break;
@@ -224,5 +250,13 @@ void UACELoginWidget::SetStatus(const FString& Msg)
 		StatusText->SetText(FText::FromString(Msg));
 		if (auto* Container=Cast<UBorder>(StatusText->GetParent()))
 			Container->SetVisibility(Msg.IsEmpty()?ESlateVisibility::Collapsed:ESlateVisibility::Visible);
+		// Icon: 2 problem, 3 in progress, otherwise 1 (done). The lobby clears it after 8 seconds.
+		const FString Lower=Msg.ToLower();
+		const bool bProblem=Lower.Contains(TEXT("could not"))||Lower.Contains(TEXT("fail"))||Lower.Contains(TEXT("error"))||Lower.Contains(TEXT("missing"))
+			||Lower.Contains(TEXT("unavailable"))||Lower.Contains(TEXT("required"))||Lower.Contains(TEXT("invalid"))||Lower.Contains(TEXT("already"))
+			||Lower.StartsWith(TEXT("enter "))||Lower.StartsWith(TEXT("choose "))||Lower.StartsWith(TEXT("select "))||Lower.StartsWith(TEXT("remove an"));
+		const bool bBusy=Lower.StartsWith(TEXT("connecting"))||Lower.StartsWith(TEXT("refreshing"))||Lower.StartsWith(TEXT("waiting"))||Lower.StartsWith(TEXT("awaiting"));
+		StatusKind=Msg.IsEmpty()?0:bProblem?2:bBusy?3:1;
+		StatusSetTime=Msg.IsEmpty()?0.0:FPlatformTime::Seconds();
 	}
 }

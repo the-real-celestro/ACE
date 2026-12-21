@@ -14,6 +14,14 @@ class UScrollBox;
 class UVerticalBox;
 class UBorder;
 class UACELoginWidget;
+class UACELobbyAccountListView;
+class UACELobbyAccountItem;
+
+/** Wraps an account row with whole-row dragging and an insertion-line drop target (ACELoginAccountOrder.cpp). */
+TSharedRef<SWidget> ACEMakeAccountOrderRow(TAttribute<UACELoginWidget*> Owner, TAttribute<FString> Id, TAttribute<FString> Title, TSharedRef<SWidget> Content);
+#if !UE_BUILD_SHIPPING
+void ACESetAccountDropPreview(const FString& Id);
+#endif
 
 /** Payload-bearing buttons avoid native popup windows, which do not render in VR. */
 UCLASS()
@@ -22,11 +30,11 @@ class UACELoginActionButton : public UButton
 	GENERATED_BODY()
 public:
 	FString Action, Value;
-	bool bAccountDragHandle = false;
+	/** Retail art used for this button (see ACELoginLobby.cpp), and whether it is the active/selected one. */
+	uint8 LobbyStyle = 0;
+	bool bLobbyAccent = false;
 	UPROPERTY() TWeakObjectPtr<UACELoginWidget> Owner;
 	UFUNCTION() void HandleAction();
-protected:
-	virtual TSharedRef<SWidget> RebuildWidget() override;
 };
 
 /** A single clickable character-list row. Carries its own list index so a shared OnClicked
@@ -59,10 +67,17 @@ class ACECLIENT_API UACELoginWidget : public UUserWidget
 public:
 	void RunAction(const FString& Action, const FString& Value = FString());
 	bool CanReorderAccounts() const;
+	/** Display-only row data for a drag preview; contains no password. */
+	const UACELobbyAccountItem* AccountDisplayItem(const FString& Id) const;
+	/** True when Id can be dropped beside TargetId (same group, no search filter). */
+	bool CanMoveAccount(const FString& Id, const FString& TargetId) const;
 	bool MoveAccountInOrder(const FString& Id, const FString& TargetId, bool bAfter);
 	virtual void NativeConstruct() override;
 	virtual void NativeDestruct() override;
 	virtual void NativeTick(const FGeometry& MyGeometry, float InDeltaTime) override;
+	/** Play page keyboard: type to jump, Backspace/Esc edit the search, arrows pick, Enter launches. */
+	virtual FReply NativeOnKeyDown(const FGeometry& InGeometry, const FKeyEvent& InKeyEvent) override;
+	virtual FReply NativeOnKeyChar(const FGeometry& InGeometry, const FCharacterEvent& InCharEvent) override;
 
 	/** True once EnsureDefaultLayout() has actually populated WidgetTree->RootWidget with our
 	 *  real Canvas/Border/TextBox layout (as opposed to it still being null / a placeholder). */
@@ -96,11 +111,19 @@ public:
 	/** Keep the launcher backdrop opaque, including when returning from the game. */
 	void SetUseDatIntroBackdrop(bool bUse);
 
+	/** Retail connect screen (local DAT layout 0x21000000): the title logo with the
+	 *  Connect/Update progress vials, shown from Login until character selection. */
+	void EndConnectScreen();
+	bool IsConnectScreenVisible() const;
+	/** True while the connect screen is still filling its vials; character select waits for it. */
+	bool IsConnectScreenHoldingCharacterSelect() const;
+
 protected:
 	friend class FACEMissingDatLoginTest;
     friend class FACEMobileTouchTest;
 	friend class FACELauncherWidgetTest;
 	friend class FACELauncherViewportTest;
+	friend class FACELauncherFirstFrameTest;
 	friend class FACEVRRigTest;
 	FACELoginSettings Profile;
 	FString ProfilePath; // Optional isolated storage for automation fixtures.
@@ -108,26 +131,107 @@ protected:
 	FString EditingServerId, BrowserServerId, PendingRemoval;
 	bool bEditingGDLE = false;
 	bool bRefreshingDirectory = false;
-	float LayoutWidth = 0;
+	FVector2D LayoutView = FVector2D::ZeroVector;
+	float LayoutBgScale = 1.f;
 	int32 StyledPage = INDEX_NONE;
 	TSharedPtr<class IHttpRequest, ESPMode::ThreadSafe> DirectoryRequest;
 	UPROPERTY() TObjectPtr<class UWidgetSwitcher> Pages;
 	UPROPERTY() TObjectPtr<class UScaleBox> ResponsiveScale;
-	UPROPERTY() TObjectPtr<class UStackBox> PlayLayout;
 	UPROPERTY() TArray<TObjectPtr<UACELoginActionButton>> NavigationButtons;
-	UPROPERTY() TMap<TObjectPtr<class UImage>, uint32> LobbyArtwork;
+	/** Right-hand column: tabs, status/confirmation and the active page. */
 	UPROPERTY() TObjectPtr<class USizeBox> DashboardSize;
 	UPROPERTY() TObjectPtr<class USizeBox> FooterSize;
+	/** Left-hand column: Your Servers and the Accounts panel. */
 	UPROPERTY() TObjectPtr<class USizeBox> SidebarSize;
-	UPROPERTY() TObjectPtr<class USizeBox> DetailSize;
+	UPROPERTY() TObjectPtr<class USizeBox> ServerListSize;
+	UPROPERTY() TObjectPtr<class USizeBox> PlayWindowSize;
+	UPROPERTY() TObjectPtr<class USizeBox> LaunchSize;
+	UPROPERTY() TObjectPtr<UBorder> PlayWindow;
+	UPROPERTY() TObjectPtr<UBorder> SelectedAccountRow;
+	UPROPERTY() TObjectPtr<class UImage> LobbyBackground;
+	/** Mirrored copy left of the backdrop for windows wider than it covers (as character select). */
+	UPROPERTY() TObjectPtr<class UImage> LobbyBackgroundSide;
+	UPROPERTY() TObjectPtr<UTextBlock> LobbySubtitle;
+	/** Codex Hall lobby: generated vignette and tint wash over the backdrop, the DAT crest, and the
+	 *  World plaque whose popover holds everything about servers. */
+	UPROPERTY() TObjectPtr<class UImage> LobbyVignette;
+	UPROPERTY() TObjectPtr<class UImage> LobbyWash;
+	UPROPERTY() TObjectPtr<class UImage> LobbyCrest;
+	UPROPERTY() TObjectPtr<UACELoginActionButton> WorldPlaque;
+	UPROPERTY() TObjectPtr<UWidget> WorldPopover;
+	UPROPERTY() TObjectPtr<UWidget> WorldScrim;
+	UPROPERTY() TObjectPtr<UWidget> WorldNub;
+	UPROPERTY() TObjectPtr<UTextBlock> WorldCount;
+	UPROPERTY() TObjectPtr<UTextBlock> PopoverName;
+	UPROPERTY() TObjectPtr<UTextBlock> PopoverTag;
+	UPROPERTY() TObjectPtr<UTextBlock> PopoverAddress;
+	UPROPERTY() TObjectPtr<UTextBlock> LaunchCaption;
+	UPROPERTY() TArray<TObjectPtr<UACELoginActionButton>> TintButtons;
+	/** Palette index (ACELobbyArt::Tint) of the selected server, applied to backdrop, windows and panels. */
+	int32 PageTint = 0;
+	/** Edit-server swatch choice; -1 keeps the server's automatic default. */
+	int32 EditingTint = -1;
+	/** 0 none, 1 ok, 2 error, 3 working: the status line's icon. */
+	int32 StatusKind = 0;
+	double StatusSetTime = 0.0;
+	bool bUpdateAvailable = false;
+	bool IsWorldMenuOpen() const;
+	void SetWorldMenuOpen(bool bOpen);
+	/** The server's saved tint, or its automatic default (Coldeve blue, Reefcull teal, then unused colours). */
+	int32 TintFor(const FString& ServerId) const;
+	void ApplyPageTint();
+	void RefreshTintButtons();
+	UPROPERTY() TObjectPtr<UTextBlock> LobbyBrand;
 	UPROPERTY() TObjectPtr<UScrollBox> ServerList;
-	UPROPERTY() TObjectPtr<UScrollBox> AccountList;
-	UPROPERTY() TObjectPtr<UScrollBox> ManagedAccountList;
+	/** Play page account picker: pinned favourites, then everything else (virtualised). */
+	UPROPERTY() TObjectPtr<UACELobbyAccountListView> AccountList;
+	UPROPERTY() TObjectPtr<UACELobbyAccountListView> FavoriteList;
+	UPROPERTY() TObjectPtr<class USizeBox> FavoriteSize;
+	UPROPERTY() TObjectPtr<UWidget> FavoriteHeader;
+	UPROPERTY() TObjectPtr<UEditableTextBox> AccountSearchBox;
+	UPROPERTY() TObjectPtr<UWidget> AccountSearchClear;
+	UPROPERTY() TObjectPtr<UTextBlock> AccountsHeading;
+	UPROPERTY() TObjectPtr<UTextBlock> AccountsEmpty;
+	UPROPERTY() TObjectPtr<UTextBlock> SelectedAccountName;
+	UPROPERTY() TObjectPtr<UTextBlock> LastLaunchedText;
+	UPROPERTY() TObjectPtr<UWidget> AccountScrollUp;
+	UPROPERTY() TObjectPtr<UWidget> AccountScrollDown;
+	UPROPERTY() TArray<TObjectPtr<UACELoginActionButton>> SortButtons;
+	UPROPERTY() TMap<FString, TObjectPtr<UACELobbyAccountItem>> AccountItems;
+	TArray<TWeakPtr<class SWidget>> LobbyFrames;
+	/** Account IDs in on-screen order (favourites first) for arrow-key selection. */
+	TArray<FString> VisibleAccountOrder;
+	bool bLobbyArtApplied = false;
+	bool bSelectedAccountFavorite = false;
+	void ApplyLobbyArt();
+	void LayoutLobby(const FVector2D& View);
+	void RefreshAccountLists();
+	void UpdateSelectedAccountInfo();
+	/** Launch is enabled only with a world and an existing account selected, and no update running. */
+	void RefreshLaunchState();
+	void MoveAccountSelection(int32 Delta);
+	bool IsLobbyKeyboardActive() const;
+	UFUNCTION() void OnAccountSearchChanged(const FText& Text);
+	UFUNCTION() void OnAccountSearchCommitted(const FText& Text, ETextCommit::Type CommitMethod);
+	UTextBlock* Heading(const FString& Text, int32 FancySize = 24);
+	UWidget* Frame(UWidget* Content, const FMargin& Padding, bool bHairline = false);
 	UPROPERTY() TObjectPtr<UScrollBox> BrowserList;
 	UPROPERTY() TObjectPtr<UTextBlock> ServerTitle;
 	UPROPERTY() TObjectPtr<UTextBlock> ServerDetail;
 	UPROPERTY() TObjectPtr<UTextBlock> ServerDescription;
 	UPROPERTY() TObjectPtr<UTextBlock> BrowserDetail;
+	/** Servers page detail column: world name, type and address, and the list's match count. */
+	UPROPERTY() TObjectPtr<UTextBlock> BrowserName;
+	UPROPERTY() TObjectPtr<UTextBlock> BrowserMeta;
+	UPROPERTY() TObjectPtr<UTextBlock> BrowserCount;
+	/** Add to My Servers, or Select this World when the directory entry is already saved. */
+	UPROPERTY() TObjectPtr<class UACELoginActionButton> BrowserImport;
+	UPROPERTY() TObjectPtr<UTextBlock> BrowserSavedNote;
+	/** Game Files check: one quiet row per DAT file. */
+	UPROPERTY() TObjectPtr<class UVerticalBox> FileRows;
+	/** Shown only on the Accounts tab (with the Launch ring on the home page). */
+	UPROPERTY() TObjectPtr<UWidget> AccountsWindow;
+	UPROPERTY() TObjectPtr<UWidget> StatusAnchor;
 	UPROPERTY() TObjectPtr<UTextBlock> FileStatus;
 	UPROPERTY() TObjectPtr<UTextBlock> FileProblem;
 	UPROPERTY() TObjectPtr<UEditableTextBox> NameBox;
@@ -146,9 +250,37 @@ protected:
 	UPROPERTY() TObjectPtr<UButton> DiscordButton;
 	UPROPERTY() TObjectPtr<class UACEUpdateSubsystem> Updater;
 	UPROPERTY() TObjectPtr<UTextBlock> UpdateText;
-	UPROPERTY() TObjectPtr<UTextBlock> LowDataModeText;
 	UPROPERTY() TObjectPtr<UTextBlock> UpdateInstallHelp;
-	UPROPERTY() TObjectPtr<class UProgressBar> UpdateProgress;
+	UPROPERTY() TObjectPtr<UBorder> ConnectScreen;
+	UPROPERTY() TObjectPtr<class UImage> ConnectLogo;
+	UPROPERTY() TObjectPtr<UTextBlock> ConnectLabel;
+	UPROPERTY() TObjectPtr<UTextBlock> ConnectUpdateLabel;
+	UPROPERTY() TObjectPtr<UTextBlock> ConnectDetail;
+	UPROPERTY() TObjectPtr<UACELoginActionButton> ConnectCancelButton;
+	UPROPERTY() TArray<TObjectPtr<class UTexture2D>> VialTextures;
+	TSharedPtr<struct FACEVialArt> VialArt;
+	float ConnectFill = 0, ConnectStepBase = 0, ConnectStepCap = 0, ConnectStepTime = 0, ConnectFailTime = -1;
+	float UpdateVialFill = 0, UpdatePageFill = 0, UpdatePageTarget = 0;
+	UPROPERTY() TObjectPtr<class USizeBox> UpdateProgressBox; // Updates-page vial, collapsed while the updater is idle.
+	bool bUpdateVialWasActive = false;
+	double UpdateVialHoldUntil = 0;
+	bool bSuppressConnectDisconnect = false;
+	bool bConnectScreenPreview = false; // -ACEConnectScreenPreview (non-shipping): loop the screen without connecting.
+	float ConnectPreviewTime = 0;
+	int32 ConnectPreviewPass = 0;
+	float LobbyShotTime = -1.f;
+	FString LobbyShotAccountId, LobbyShotServerId;
+	int32 ConnectPhase = 0; // 0 connecting, 1 connected (left vial filling), 2 updating, 3 both vials done.
+	float ConnectPhaseTime = 0;
+	bool bUpdateDownloadRequested = false, bUpdatePhaseFinished = false;
+	void MarkConnected();
+	void BeginUpdatePhase();
+	void TickUpdatePhase(float& Target, FString& Text);
+	void TickConnectPreview(float DeltaTime);
+	void ShowConnectScreen();
+	void SetConnectStep(float Base, float Cap, const FString& Text);
+	void TickConnectScreen(float DeltaTime);
+	void LoadVialArt();
 	UPROPERTY() TObjectPtr<UACELoginActionButton> UpdateNavButton;
 	UPROPERTY() TObjectPtr<UButton> CheckUpdateButton;
 	UPROPERTY() TObjectPtr<UButton> DownloadUpdateButton;
@@ -161,6 +293,7 @@ protected:
 	UPROPERTY() TObjectPtr<UTextBlock> RememberPasswordsMark;
 	UFUNCTION() void OnRememberPasswordsChanged(bool bChecked);
 	float UpdatePollTime = 0;
+	float AccountRecencyPollTime = 0;
 	void RefreshUpdateControls();
 	void RefreshServers();
 	void RefreshAccounts();
@@ -176,7 +309,7 @@ protected:
 	bool ValidateGameFiles();
 	UFUNCTION() void OnSearchChanged(const FText& Text);
 	UFUNCTION() void OnDatChanged(const FText& Text);
-	UTextBlock* Label(const FString& Text, int32 Size = 18, bool bMuted = false);
+	UTextBlock* Label(const FString& Text, int32 Size = 18, bool bMuted = false, float BitmapScale = 1.25f);
 	UACELoginActionButton* ActionButton(const FString& Text, const FString& Action, const FString& Value = FString(), bool bAccent = false);
 	UEditableTextBox* Field(UVerticalBox* Parent, const FString& Title, const FName Name, bool bSecret = false);
 	/** CRITICAL: builds WidgetTree->RootWidget BEFORE UUserWidget::RebuildWidget() ever runs.

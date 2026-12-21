@@ -13,6 +13,7 @@
 #include "ACEDesktopDisplay.h"
 #include "Widgets/SWindow.h"
 #include "ACEDesktopPointer.h"
+#include "ACENativeCursor.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/App.h"
 #include "VR/ACEVRComponent.h"
@@ -5075,6 +5076,8 @@ void AACEPlayerController::EnsureRetailMouseCursor()
 	MouseCursorWidget->SetCursorScale(CursorScale);
 	CurrentMouseCursor = EMouseCursor::Default;
 	SetMouseCursorWidget(EMouseCursor::Default, MouseCursorWidget);
+	if(auto* LP=GetLocalPlayer())NativeCursor=FACENativeCursor::Create(LP->ViewportClient);
+	if(NativeCursor)NativeCursor->SetScale(CursorScale);
 	// Let Slate's cursor query select the native window affordance independently
 	// of the world-selection cursor, including while a drag retains capture.
 	const TPair<EMouseCursor::Type, uint32> WindowCursors[] = {

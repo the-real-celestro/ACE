@@ -6,9 +6,11 @@
 #include "ACELoginProfile.h"
 #include "ACELoginSettings.h"
 #include "ACELoginWidget.h"
+#include "ACELobbyAccountList.h"
 #include "ACEUpdateSubsystem.h"
 #include "ACEClientBuild.h"
 #include "ACEPlayerController.h"
+#include "ACEDesktopDisplay.h"
 #include "ACEDatSubsystem.h"
 #include "UI/ACERetailTextBlock.h"
 #include "TimerManager.h"
@@ -35,6 +37,7 @@
 #include "RenderingThread.h"
 #include "UObject/StrongObjectPtr.h"
 #include "Input/DragAndDrop.h"
+#include "Widgets/Text/STextBlock.h"
 #include "HAL/IConsoleManager.h"
 #include "UObject/UObjectIterator.h"
 
@@ -171,24 +174,46 @@ bool FACELauncherWidgetTest::RunTest(const FString&)
     W->RunAction(TEXT("gdle")); W->RunAction(TEXT("saveserver"));
     TestEqual(TEXT("Accounts are shared when switching to a new server"),W->AccountBox->GetText().ToString(),FString(TEXT("Adventurer")));
     TestEqual(TEXT("Server switch retains selected alias"),W->AccountAliasBox->GetText().ToString(),FString(TEXT("Coldeve crafter")));
-    TestEqual(TEXT("Every saved account is offered on each server"),W->AccountList->GetChildrenCount(),2);
+    TestEqual(TEXT("Every saved account is offered on each server"),W->AccountList->GetNumItems(),2);
     W->RunAction(TEXT("accounts"));
-    TestEqual(TEXT("Account management has its own page"),W->Pages->GetActiveWidgetIndex(),6);
-    TestEqual(TEXT("Account manager lists the same saved accounts"),W->ManagedAccountList->GetChildrenCount(),2);
+    TestEqual(TEXT("Accounts is the home page"),W->Pages->GetActiveWidgetIndex(),0);
+    TestTrue(TEXT("Manage Account edits the selected account"),W->AccountBox->GetText().ToString()==TEXT("Adventurer"));
     W->RunAction(TEXT("play"));
     TestTrue(TEXT("Selected GDLE type stored"),W->Profile.SelectedServer()->bGDLE);
     W->RunAction(TEXT("selectserver"),HomeId);
     TestEqual(TEXT("Switching servers preserves the chosen identity"),W->Profile.SelectedAccountId,SecondAccountId);
     W->RunAction(TEXT("selectaccount"),W->Profile.Accounts[1].Id);
     TestEqual(TEXT("Account selection keeps authentication username rather than alias"),W->Profile.Account,FString(TEXT("Adventurer")));
-    for(auto* List:{W->AccountList.Get(),W->ManagedAccountList.Get()})
+    // Play lists A-Z by default; Custom follows the Accounts tab order.
+    TestEqual(TEXT("Play page sorts accounts A-Z by default"),W->Profile.AccountSort,FString(TEXT("az")));
+    auto PlayItem=[&](int32 Index){ return W->AccountList->GetNumItems()>Index?Cast<UACELobbyAccountItem>(W->AccountList->GetListItems()[Index]):nullptr; };
+    TestTrue(TEXT("A-Z puts Coldeve before Conquest"),PlayItem(0)&&PlayItem(0)->Id==SecondAccountId);
+    W->RunAction(TEXT("sortcustom"));
     {
-        auto* Button=Cast<UACELoginActionButton>(List->GetChildAt(1));
-        auto* Size=Button?Cast<USizeBox>(Button->GetContent()):nullptr;
-        auto* Title=Size?Cast<UTextBlock>(Size->GetContent()):nullptr;
-        TestTrue(TEXT("Play and Accounts rows display alias with username"),Title&&Title->GetText().ToString()==TEXT("Coldeve crafter (Adventurer)"));
-        TestTrue(TEXT("Rows distinguish duplicate usernames by stable ID"),Button&&Button->Value==SecondAccountId);
+        auto* Item=PlayItem(1);
+        TestTrue(TEXT("Account rows display alias over username"),Item&&Item->Title==TEXT("Coldeve crafter")&&Item->Username==TEXT("Adventurer"));
+        TestTrue(TEXT("Play rows distinguish duplicate usernames by stable ID"),Item&&Item->Id==SecondAccountId);
     }
+    // Favourites pin to their own list, persist, and leave credentials alone.
+    W->RunAction(TEXT("togglefavorite"),SecondAccountId);
+    TestEqual(TEXT("Favorite moves out of the full list"),W->AccountList->GetNumItems(),1);
+    TestEqual(TEXT("Favorite is pinned"),W->FavoriteList->GetNumItems(),1);
+    TestEqual(TEXT("Keyboard order lists favorites first"),W->VisibleAccountOrder.Num()>0?W->VisibleAccountOrder[0]:FString(),SecondAccountId);
+    {
+        FACELoginSettings Saved;
+        TestTrue(TEXT("Favorite and sort are saved"),ACELoginSettings::Load(Saved,W->ProfilePath)&&Saved.AccountSort==TEXT("custom")
+            &&Saved.Accounts.Num()==2&&Saved.Accounts[1].bFavorite&&!Saved.Accounts[0].bFavorite);
+    }
+    W->RunAction(TEXT("togglefavorite"),SecondAccountId);
+    TestEqual(TEXT("Unfavorite returns the account to the full list"),W->AccountList->GetNumItems(),2);
+    // Search narrows both lists and keeps a visible selection.
+    W->AccountSearchBox->SetText(FText::FromString(TEXT("conquest"))); W->OnAccountSearchChanged(W->AccountSearchBox->GetText());
+    TestEqual(TEXT("Search filters accounts case-insensitively"),W->AccountList->GetNumItems(),1);
+    TestEqual(TEXT("Search moves selection to a visible account"),W->Profile.SelectedAccountId,FirstAccountId);
+    W->RunAction(TEXT("clearsearch"));
+    TestEqual(TEXT("Clearing search restores every account"),W->AccountList->GetNumItems(),2);
+    W->MoveAccountSelection(1);
+    TestEqual(TEXT("Arrow keys move the selection"),W->Profile.SelectedAccountId,SecondAccountId);
     W->RunAction(TEXT("accounts"));
     TFunction<TSharedPtr<SWidget>(TSharedRef<SWidget>,FName)> FindTag=[&](TSharedRef<SWidget> Widget,FName Tag)->TSharedPtr<SWidget>
     {
@@ -198,19 +223,54 @@ bool FACELauncherWidgetTest::RunTest(const FString&)
         return nullptr;
     };
     const auto RowGeometry=FGeometry::MakeRoot(FVector2D(600,40),FSlateLayoutTransform());
+    {
+        auto ClickRow=ACEMakeAccountOrderRow(W,FirstAccountId,TEXT("Account"),SNullWidget::NullWidget);
+        const FPointerEvent Mouse(0,FVector2D(100,20),FVector2D(100,20),{EKeys::LeftMouseButton},EKeys::LeftMouseButton,0,FModifierKeysState());
+        ClickRow->OnPreviewMouseButtonDown(RowGeometry,Mouse);ClickRow->OnMouseButtonUp(RowGeometry,Mouse);
+        TestEqual(TEXT("Click without a drag still selects the account"),W->Profile.SelectedAccountId,FirstAccountId);
+        W->RunAction(TEXT("selectaccount"),SecondAccountId);
+    }
     const FString EditedAlias=TEXT("Unsaved account label");
     W->AccountAliasBox->SetText(FText::FromString(EditedAlias));
     auto DragAccount=[&](const FString& Source,const FString& Target,bool After)
     {
         const FString PreviousFirst=W->Profile.Accounts[0].Id;
-        auto Grip=FindTag(W->ManagedAccountList->TakeWidget(),FName(*(TEXT("AccountOrderGrip.")+Source)));
-        auto Row=FindTag(W->ManagedAccountList->TakeWidget(),FName(*(TEXT("AccountOrderRow.")+Target)));
-        if (!TestTrue(TEXT("Account rows expose a grip and full-width drop target"),Grip&&Row)) return;
-        const FVector2D Position(10,After?35:5);
+        // The same wrapper the Play page's list rows use.
+        const auto SourceRow=ACEMakeAccountOrderRow(W,Source,Source,SNullWidget::NullWidget);
+        const auto TargetRow=ACEMakeAccountOrderRow(W,Target,Target,SNullWidget::NullWidget);
+        auto SourceTarget=FindTag(SourceRow,FName(*(TEXT("AccountOrderRow.")+Source)));
+        auto Row=FindTag(TargetRow,FName(*(TEXT("AccountOrderRow.")+Target)));
+        if (!TestTrue(TEXT("Account rows expose whole-row drag and drop targets"),SourceTarget&&Row)) return;
+        TestFalse(TEXT("Account dragging no longer requires a separate grip"),FindTag(SourceRow,FName(*(TEXT("AccountOrderGrip.")+Source))).IsValid());
+        const FPointerEvent StarPress(0,FVector2D(16,20),FVector2D(16,20),{EKeys::LeftMouseButton},EKeys::LeftMouseButton,0,FModifierKeysState());
+        TestFalse(TEXT("Favorite star retains its own click instead of starting a drag"),SourceTarget->OnPreviewMouseButtonDown(RowGeometry,StarPress).IsEventHandled());
+        const FPointerEvent Press(0,FVector2D(80,20),FVector2D(80,20),{EKeys::LeftMouseButton},EKeys::LeftMouseButton,0,FModifierKeysState());
+        const auto PressReply=SourceTarget->OnPreviewMouseButtonDown(RowGeometry,Press);
+        TestTrue(TEXT("Pressing the account body arms threshold-based dragging"),PressReply.IsEventHandled()&&PressReply.GetDetectDragRequest()==SourceTarget);
+        const FVector2D Position(100,After?35:5);
         const FPointerEvent Mouse(0,Position,Position,{EKeys::LeftMouseButton},EKeys::LeftMouseButton,0,FModifierKeysState());
-        const auto Drag=Grip->OnDragDetected(RowGeometry,Mouse).GetDragDropContent();
-        if (!TestTrue(TEXT("Account grip starts a drag"),Drag.IsValid())) return;
+        const auto Drag=SourceTarget->OnDragDetected(RowGeometry,Mouse).GetDragDropContent();
+        if (!TestTrue(TEXT("Dragging the account body starts a drag"),Drag.IsValid())) return;
         TestTrue(TEXT("Drag decorator works without a native popup"),Drag->IsWindowlessOperation()&&Drag->GetDefaultDecorator().IsValid());
+        const auto Preview=Drag->GetDefaultDecorator();
+        TestTrue(TEXT("Moving preview is a full account row"),Preview->GetTag()==FName(TEXT("AccountDragPreview"))&&FindTag(Preview.ToSharedRef(),TEXT("AccountDragTitle"))&&FindTag(Preview.ToSharedRef(),TEXT("AccountDragWhen")));
+        const auto Label=StaticCastSharedPtr<STextBlock>(FindTag(Preview.ToSharedRef(),TEXT("AccountDragTitle")));
+        TestEqual(TEXT("Moving preview preserves the account display name"),Label->GetText().ToString(),W->AccountDisplayItem(Source)->Title);
+        const FVector2D Before=Drag->GetDecoratorPosition(), Delta(37,19);
+        const FPointerEvent Moved(0,Position+Delta,Position,{EKeys::LeftMouseButton},EKeys::LeftMouseButton,0,FModifierKeysState());
+        Drag->OnDragged(FDragDropEvent(Moved,Drag));
+        TestTrue(TEXT("Full row preview follows pointer movement without losing its grab offset"),Drag->GetDecoratorPosition().Equals(Before+Delta,.01));
+        Drag->OnDragged(FDragDropEvent(Mouse,Drag));
+        if(FApp::CanEverRender())
+        {
+            const FVector2D PreviewSize(600,40);FWidgetRenderer PreviewRenderer(false,true);
+            auto* PreviewTarget=FWidgetRenderer::CreateTargetFor(PreviewSize,TF_Bilinear,true);
+            PreviewRenderer.DrawWidget(PreviewTarget,Preview.ToSharedRef(),PreviewSize,0);FlushRenderingCommands();
+            TArray<FColor> Pixels;PreviewTarget->GameThread_GetRenderTargetResource()->ReadPixels(Pixels);
+            TArray64<uint8> PNG;FImageUtils::PNGCompressImageArray(600,40,Pixels,PNG);
+            const FString Folder=FPaths::ProjectSavedDir()/TEXT("Automation/Launcher");IFileManager::Get().MakeDirectory(*Folder,true);
+            FFileHelper::SaveArrayToFile(PNG,*(Folder/TEXT("account-drag-preview.png")));PreviewTarget->ReleaseResource();
+        }
         TestFalse(TEXT("Unrelated payload cannot reorder accounts"),Row->OnDrop(RowGeometry,FDragDropEvent(Mouse,MakeShared<FDragDropOperation>())).IsEventHandled());
         TestTrue(TEXT("Hover accepts account drag and shows insertion marker"),Row->OnDragOver(RowGeometry,FDragDropEvent(Mouse,Drag)).IsEventHandled());
         Row->OnDragLeave(FDragDropEvent(Mouse,Drag));
@@ -233,14 +293,25 @@ bool FACELauncherWidgetTest::RunTest(const FString&)
     TestTrue(TEXT("Saved order retains both duplicate identities and selection"),Ordered.Accounts.Num()==2
         && Ordered.Accounts[0].Id==SecondAccountId && Ordered.Accounts[1].Id==FirstAccountId && Ordered.SelectedAccountId==SecondAccountId);
     TestTrue(TEXT("Drag does not save unfinished alias edits"),Ordered.Accounts[0].Alias==TEXT("Coldeve crafter"));
-    for (auto* List:{W->AccountList.Get(),W->ManagedAccountList.Get()})
-        TestEqual(TEXT("Both account lists show the saved order"),CastChecked<UACELoginActionButton>(List->GetChildAt(0))->Value,SecondAccountId);
+    TestTrue(TEXT("Custom sort on Play shows the saved order"),W->AccountList->GetNumItems()>0&&CastChecked<UACELobbyAccountItem>(W->AccountList->GetListItems()[0])->Id==SecondAccountId);
     W->AccountAliasBox->SetText(FText::FromString(TEXT("Coldeve crafter")));
     // Restore upward without disturbing selection or any credentials.
     DragAccount(FirstAccountId,SecondAccountId,false);
     TestEqual(TEXT("Moving up restores the first account"),W->Profile.Accounts[0].Id,FirstAccountId);
     W->RunAction(TEXT("play"));
-    TestFalse(TEXT("An old drag cannot reorder from another page"),W->MoveAccountInOrder(FirstAccountId,SecondAccountId,true));
+    // Under A-Z a drag adopts the order on screen, then switches to Custom.
+    W->RunAction(TEXT("sortaz"));
+    TestTrue(TEXT("Play list drag works under A-Z"),W->MoveAccountInOrder(SecondAccountId,FirstAccountId,true));
+    TestEqual(TEXT("Dragging switches the list to Custom"),W->Profile.AccountSort,FString(TEXT("custom")));
+    TestEqual(TEXT("A-Z drag keeps the dropped position"),W->Profile.Accounts[0].Id,FirstAccountId);
+    W->NativeTick(W->GetCachedGeometry(),0);
+    W->RunAction(TEXT("togglefavorite"),SecondAccountId);
+    TestFalse(TEXT("Accounts cannot be dragged between Favorites and All accounts"),W->MoveAccountInOrder(FirstAccountId,SecondAccountId,false));
+    W->RunAction(TEXT("togglefavorite"),SecondAccountId);
+    W->AccountSearchBox->SetText(FText::FromString(TEXT("co"))); W->OnAccountSearchChanged(W->AccountSearchBox->GetText());
+    TestFalse(TEXT("Reordering is off while a search filter is active"),W->CanReorderAccounts()||W->MoveAccountInOrder(SecondAccountId,FirstAccountId,false));
+    W->RunAction(TEXT("clearsearch"));
+    W->RunAction(TEXT("selectaccount"),SecondAccountId);
     W->RunAction(TEXT("removeaccount")); W->RunAction(TEXT("cancelremove"));
     TestEqual(TEXT("Cancelled removal keeps accounts"),W->Profile.Accounts.Num(),2);
     W->Profile.Servers[0].Description.Reset(); W->SelectServer(HomeId);
@@ -331,7 +402,7 @@ bool FACELauncherWidgetTest::RunTest(const FString&)
             CheckActions(W->FooterSize,Size.Y);
             if(W->Pages->GetActiveWidgetIndex()==0)
             {
-                TestTrue(TEXT("Saved server list retains room for a row"),W->ServerList->GetCachedGeometry().GetAbsoluteSize().Y>=25);
+                TestTrue(TEXT("World plaque names the selected server"),W->ServerTitle->GetCachedGeometry().GetAbsoluteSize().Y>=10);
                 TestTrue(TEXT("Saved account list retains room for a row"),W->AccountList->GetCachedGeometry().GetAbsoluteSize().Y>=25);
             }
             TArray<FColor> Pixels; FReadSurfaceDataFlags ReadFlags; ReadFlags.SetLinearToGamma(true); Target->GameThread_GetRenderTargetResource()->ReadPixels(Pixels,ReadFlags);
@@ -460,6 +531,16 @@ bool FACELauncherViewportTest::RunTest(const FString&)
         const FVector2D Last=Screen.AbsoluteToLocal(Geometry.LocalToAbsolute(Size));
         TestTrue(TEXT("Login controls have usable dimensions"),Size.X>50 && Size.Y>15);
         TestTrue(TEXT("Login controls are fully within the live viewport"),First.X>=0 && First.Y>=0 && Last.X<=Screen.GetLocalSize().X+1 && Last.Y<=Screen.GetLocalSize().Y+1);
+    }
+    {
+        class FStartupDisplay final : public FACEDesktopDisplay
+        {public:bool Ready=false;bool IsStartupReady()const override{return Ready;}};
+        const auto Previous=PC->DesktopDisplay;
+        auto Pending=MakeShared<FStartupDisplay>();PC->DesktopDisplay=Pending;
+        W->RemoveFromParent();PC->ShowLoginUI();
+        TestFalse(TEXT("Lobby is not painted during the initial native fullscreen repair"),W->IsInViewport());
+        Pending->Ready=true;PC->ShowLoginUI();PC->DesktopDisplay=Previous;
+        TestTrue(TEXT("The same lobby is attached once fullscreen has settled"),W->IsInViewport()&&PC->LoginWidget==W);
     }
     auto* Dat=World->GetGameInstance()->GetSubsystem<UACEDatSubsystem>();
     // The launched client's background loader owns these resources. Reloading

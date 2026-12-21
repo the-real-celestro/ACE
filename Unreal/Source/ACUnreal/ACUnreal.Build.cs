@@ -21,6 +21,11 @@ public class ACUnreal : ModuleRules
 		{
 			"Landscape"
 		});
+
+		if (Target.Platform == UnrealTargetPlatform.Mac)
+		{
+			PrivateDependencyModuleNames.Add("ApplicationCore");
+		}
 		if (Target.IsInPlatformGroup(UnrealPlatformGroup.Linux) &&
 			(Target.Type == TargetType.Game || Target.Type == TargetType.Client))
 		{

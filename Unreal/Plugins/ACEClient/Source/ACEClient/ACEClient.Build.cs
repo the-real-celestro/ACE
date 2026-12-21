@@ -43,6 +43,12 @@ public class ACEClient : ModuleRules
 			PublicSystemLibraries.Add("Shell32.lib");
 			PublicSystemLibraries.Add("Advapi32.lib");
 		}
+		if (Target.Platform == UnrealTargetPlatform.Mac)
+		{
+			// Launcher passwords are stored in the macOS Keychain.
+			PublicFrameworks.Add("Security");
+			PublicFrameworks.Add("AppKit");
+		}
 		if (Target.Platform == UnrealTargetPlatform.Android)
 		{
 			PrivateDependencyModuleNames.Add("Launch");
