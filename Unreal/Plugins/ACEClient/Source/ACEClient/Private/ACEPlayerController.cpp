@@ -5347,6 +5347,11 @@ void AACEPlayerController::TickPendingCharacterSelect()
 	{
 		return;
 	}
+	// Retail order: the connect screen finishes its update vial before character select opens.
+	if (LoginWidget && LoginWidget->IsConnectScreenHoldingCharacterSelect())
+	{
+		return;
+	}
 	if (!TryPrefetchCharacterSelectAssets())
 	{
 		if (LoginWidget)
@@ -5359,6 +5364,7 @@ void AACEPlayerController::TickPendingCharacterSelect()
 		{
 			UE_LOG(LogTemp, Warning, TEXT("ACE: %s"), *CharacterSelectLoadError);
 			bPendingCharSelect = false;
+			if (LoginWidget) LoginWidget->EndConnectScreen(); // Show the error and Login retry.
 		}
 		return;
 	}
