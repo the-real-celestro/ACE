@@ -2414,7 +2414,7 @@ bool FACEVRRigTest::RunTest(const FString& Parameters)
 				TestEqual(TEXT("Switching arc to bolt rebuilds the three-strip straight-line topology"),VR->MissileTrajectory->GetProcMeshSection(0)->GetRenderIndexCount(),18);
 				VR->UpdateWorldSelectionHighlights(VR->PredictedCombatTarget.Get(),nullptr);
 				const auto* Part=Cast<UPrimitiveComponent>(Second->Appearance->GetPartMesh(0));
-				TestTrue(TEXT("Predicted hit uses the same model tint as world selection"),Part && Part->GetCustomPrimitiveData().Data.IsValidIndex(1) && Part->GetCustomPrimitiveData().Data[1]==1.f);
+				TestTrue(TEXT("Predicted hit uses the same model tint as world selection"),Part && Part->GetCustomPrimitiveData().Data.IsValidIndex(1) && Part->GetCustomPrimitiveData().Data[1]==.25f);
 				auto* Blocker=World->SpawnActor<AActor>();
 				auto* Wall=NewObject<UBoxComponent>(Blocker); Blocker->SetRootComponent(Wall);
 				Wall->SetBoxExtent(FVector(20,100,100)); Wall->SetCollisionEnabled(ECollisionEnabled::QueryOnly);

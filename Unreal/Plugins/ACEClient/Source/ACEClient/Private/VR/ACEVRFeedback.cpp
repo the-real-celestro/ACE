@@ -30,8 +30,8 @@ void UACEVRComponent::UpdateWorldSelectionHighlights(AACEWorldEntityActor* Selec
 	for (auto Previous : {HighlightedSelection,HighlightedHover})
 		if (auto* Actor=Previous.Get(); Actor && Actor!=Selection && Actor!=Hover) Actor->SetSelectionHighlight(0.f);
 	HighlightedSelection=Selection; HighlightedHover=Hover;
-	if (Hover && Hover!=Selection) Hover->SetSelectionHighlight(.45f);
-	if (Selection) Selection->SetSelectionHighlight(1.f);
+	if (Hover && Hover!=Selection) Hover->SetSelectionHighlight(ACERuntimeOptions::ObjectGlowHoverStrength);
+	if (Selection) Selection->SetSelectionHighlight(ACERuntimeOptions::ObjectGlowSelectionStrength);
 }
 
 void UACEVRComponent::UpdateInteractionFeedback(bool Available)

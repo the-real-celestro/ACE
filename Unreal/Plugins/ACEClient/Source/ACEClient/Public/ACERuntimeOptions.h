@@ -5,6 +5,10 @@ namespace ACERuntimeOptions
 // Render::SetDegradeLevelInternal at neutral detail.
 inline constexpr int32 ClassicDynamicLightLimit = 7;
 inline constexpr bool DefaultLegionsAC1DayColors = true;
+// Object glow strengths (CustomPrimitiveData index 1) shared by desktop and VR.
+// Upstream used hover 0.45 and selection 1.0; dialed back to about 25%.
+inline constexpr float ObjectGlowHoverStrength = 0.11f;
+inline constexpr float ObjectGlowSelectionStrength = 0.25f;
 struct FOption { const TCHAR* Key; const TCHAR* Label; float Default, Min, Max; };
 inline constexpr FOption Values[] = {
  {TEXT("MasterVolume"),TEXT("Master Volume"),1,0,1},

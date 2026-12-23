@@ -332,10 +332,10 @@ bool FACEDesktopHighlightTest::RunTest(const FString&)
  PC->PollObjectHover();PC->UpdateObjectHighlights(true);
  auto* Appearance=Entity->FindComponentByClass<UACECharacterAppearanceComponent>();
  auto Strength=[&](){auto* Part=Cast<UPrimitiveComponent>(Appearance->GetPartMesh(0));const auto& Data=Part->GetCustomPrimitiveData().Data;return Data.IsValidIndex(1)?Data[1]:0.f;};
- TestEqual(TEXT("Gaze hover uses VR glow strength"),Strength(),.45f);
+ TestEqual(TEXT("Gaze hover uses VR glow strength"),Strength(),.11f);
  auto Click=[&](){PC->PlayerInput->FlushPressedKeys();PC->PlayerInput->InputKey(FInputKeyEventArgs::CreateSimulated(EKeys::LeftMouseButton,IE_Pressed,1.f));PC->PlayerInput->ProcessInputStack({},.016f,false);PC->PollObjectClick();};
  Click();TestEqual(TEXT("Mouselook click selects gaze target"),Client->GetSelectedObject().Guid,Object.Guid);
- PC->UpdateObjectHighlights(true);TestEqual(TEXT("Selected glow uses VR full strength"),Strength(),1.f);
+ PC->UpdateObjectHighlights(true);TestEqual(TEXT("Selected glow uses VR full strength"),Strength(),.25f);
  {
   FACEWorldObject Self=Object;Self.Guid=Session->PlayerGuid;Self.bIsSelf=true;Self.bIsPlayer=true;
   Session->WorldObjects.Add(Self.Guid,Self);
@@ -356,24 +356,24 @@ bool FACEDesktopHighlightTest::RunTest(const FString&)
   };
   const uint64 AppearanceRevision=SelfAppearance->GetAppearanceRevision();
   Client->SelectObject(Self.Guid);PC->UpdateObjectHighlights(true);
-  CheckSelf(TEXT("Selected self receives the full object glow on every part"),1.f);
+  CheckSelf(TEXT("Selected self receives the full object glow on every part"),.25f);
   PC->UpdateObjectHighlights(true,false);
-  CheckSelf(TEXT("VR self selection uses the same local body glow"),1.f);
+  CheckSelf(TEXT("VR self selection uses the same local body glow"),.25f);
   Client->SelectObject(Object.Guid);PC->UpdateObjectHighlights(true);
   CheckSelf(TEXT("Selecting another object clears the player glow"),0.f);
-  TestEqual(TEXT("Other selected actors still glow"),Strength(),1.f);
+  TestEqual(TEXT("Other selected actors still glow"),Strength(),.25f);
   Client->SelectObject(Self.Guid);PC->UpdateObjectHighlights(true);
   ACERuntimeOptions::Set(TEXT("ObjectGlow"),0);PC->UpdateObjectHighlights(true);
   CheckSelf(TEXT("Object glow preference clears the selected player too"),0.f);
   ACERuntimeOptions::Set(TEXT("ObjectGlow"),1);PC->UpdateObjectHighlights(true);
-  CheckSelf(TEXT("Re-enabling object glow restores self selection"),1.f);
+  CheckSelf(TEXT("Re-enabling object glow restores self selection"),.25f);
   PC->UpdateObjectHighlights(false);
   CheckSelf(TEXT("Portal and session transitions clear the local glow"),0.f);
   PC->UpdateObjectHighlights(true);PC->UnPossess();PC->UpdateObjectHighlights(true);
   CheckSelf(TEXT("Changing possession clears the old player model"),0.f);
   TestEqual(TEXT("Selecting self never rebuilds its appearance"),SelfAppearance->GetAppearanceRevision(),AppearanceRevision);
  }
- PC->UpdateObjectHighlights(true);TestEqual(TEXT("Other selected actors still glow"),Strength(),1.f);
+ PC->UpdateObjectHighlights(true);TestEqual(TEXT("Other selected actors still glow"),Strength(),.25f);
  Click();TestEqual(TEXT("Double click consumes the interaction pair"),PC->LastLeftClickGuid,0);
  TestTrue(TEXT("Interaction preserves mouselook"),PC->bMouseLookActive);
  {

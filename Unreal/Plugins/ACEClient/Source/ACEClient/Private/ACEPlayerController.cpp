@@ -8639,12 +8639,12 @@ void AACEPlayerController::UpdateObjectHighlights(bool bEnabled, bool bDesktop)
 	for (auto Previous:{DesktopHighlightSelection,DesktopHighlightHover})
 		if (auto* Actor=Previous.Get(); Actor && Actor!=Selection && Actor!=Hover) Actor->SetSelectionHighlight(0.f);
 	DesktopHighlightSelection=Selection; DesktopHighlightHover=Hover;
-	if (Hover && Hover!=Selection) Hover->SetSelectionHighlight(.45f);
-	if (Selection) Selection->SetSelectionHighlight(1.f);
+	if (Hover && Hover!=Selection) Hover->SetSelectionHighlight(ACERuntimeOptions::ObjectGlowHoverStrength);
+	if (Selection) Selection->SetSelectionHighlight(ACERuntimeOptions::ObjectGlowSelectionStrength);
 	if (auto* Previous=HighlightedPlayerAppearance.Get(); Previous && Previous!=PlayerAppearance)
 		Previous->SetSelectionHighlight(0.f);
 	HighlightedPlayerAppearance=PlayerAppearance;
-	if (PlayerAppearance) PlayerAppearance->SetSelectionHighlight(1.f);
+	if (PlayerAppearance) PlayerAppearance->SetSelectionHighlight(ACERuntimeOptions::ObjectGlowSelectionStrength);
 }
 
 void AACEPlayerController::PollObjectHover()
